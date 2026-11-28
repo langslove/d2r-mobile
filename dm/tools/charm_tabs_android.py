@@ -9,7 +9,8 @@ from inventory12x7_android import LAYOUT, PANEL, casc, entries, overlay_contract
 
 GROUPS = ("controller/console/switch", "0touch_console_switch_lay")
 SPRITES = "data/hd/global/ui/controller/panel/zsbag/"
-WIDGETS = ("TouchBagTab0", "TouchBagTab1", "TouchBagHi0", "TouchBagHi1")
+WIDGETS = ("TouchBagTab0", "TouchBagTab1", "TouchBagHi0", "TouchBagHi1", "TouchBagCount0")
+PAD_LEGENDS = ("TouchBagKeyL", "TouchBagKeyR")
 
 
 def add_tabs(source, reference, output):
@@ -44,13 +45,19 @@ def add_tabs(source, reference, output):
                 path = LAYOUT + group + PANEL
                 original = resource(tree / "data", index[path]).decode("utf-8-sig")
                 template = (reference / path).read_text(encoding="utf-8-sig")
+                names = WIDGETS + PAD_LEGENDS if group.startswith("controller/") else WIDGETS
                 widgets = [line.strip().rstrip(",") for line in template.splitlines()
-                           if any(f'"name": "{name}"' in line for name in WIDGETS)]
-                assert len(widgets) == 4 and "TouchBagTab0" not in original, path
+                           if any(f'"name": "{name}"' in line for name in names)]
+                assert len(widgets) == len(names) and "TouchBagTab0" not in original, path
+                positions = {"TouchBagKeyL": (73, 460), "TouchBagKeyR": (426, 460)}
+                for i, widget in enumerate(widgets):
+                    for name, (x, y) in positions.items():
+                        if f'"name": "{name}"' in widget:
+                            widgets[i] = widget.replace('"x": 99999, "y": 0', f'"x": {x}, "y": {y}')
                 end = re.search(r'\]\s*\}\s*,?\s*\]\s*\}\s*$', original)
                 assert end, path
                 before = original[:end.start()].rstrip()
-                updated = before.rstrip(",") + ",\n" + ",\n".join(widgets).replace("/zsbag/BagTab", "/kcharm/BagTab") + "\n" + original[end.start():]
+                updated = before.rstrip(",") + ",\n" + ",\n".join(widgets).replace("/zsbag/Bag", "/kcharm/Bag") + "\n" + original[end.start():]
                 file = work / (group.replace("/", "_") + ".json")
                 file.write_text(updated, encoding="utf8")
                 replacements[path] = file

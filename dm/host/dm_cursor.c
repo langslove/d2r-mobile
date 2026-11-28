@@ -194,14 +194,18 @@ static atomic_int g_charm_tab_request;
 static atomic_int g_charm_pad_active;
 
 void dm_cursor_apply(uint64_t *buttons, int32_t *lx, int32_t *ly) {
-    static uint64_t previous_shoulders;
-    uint64_t shoulders = *buttons & (DM_BTN_L | DM_BTN_R);
+    static uint64_t previous_shoulders, consumed_shoulders;
+    const uint64_t left = DM_BTN_ZL;
+    const uint64_t right = DM_BTN_ZR;
+    uint64_t shoulders = *buttons & (left | right);
     uint64_t pressed = shoulders & ~previous_shoulders;
     previous_shoulders = shoulders;
+    consumed_shoulders &= shoulders;
     if (atomic_load(&g_charm_pad_active) && pressed) {
-        atomic_store(&g_charm_tab_request, (pressed & DM_BTN_R) ? 2 : 1);
-        *buttons &= ~pressed;
+        atomic_store(&g_charm_tab_request, (pressed & right) ? 2 : 1);
+        consumed_shoulders |= pressed;
     }
+    *buttons &= ~consumed_shoulders;
     cursor_apply(buttons, lx, ly);
     // 装备对比（单击装备 = 自己的说明 + 身上那件并排，不加手势不加按钮）：原版是「按住来比较」，触摸没有按住的键——
     // 有物品区的面板开着期间一直开着对比位（dm_item_compare，不经手柄键、不翻页签），说明框出来时就并排带上身上同部位那件；面板关了收掉
@@ -2447,13 +2451,36 @@ static void ui_charm_tabs_pump(uint64_t root) {
     int request = atomic_exchange(&g_charm_tab_request, 0);
     dm_hud_info info;
     dm_hud_get(&info);
-    atomic_store(&g_charm_pad_active, info.valid && !info.holding);
+    // A shared inventory widget stays visible beside stash and cube panels.
+    // Keep their native shoulder navigation while those panels are open.
+    uint64_t stash = ui_panel(root, "BankExpansionLayout");
+    uint64_t cube = ui_panel(root, "HoradricCubeLayout");
+    int paired = (stash && *(uint8_t *)(stash + 0x50)) ||
+                 (cube && *(uint8_t *)(cube + 0x50));
+    atomic_store(&g_charm_pad_active, info.valid && !info.holding && !paired);
     if (request && info.valid && !info.holding && (*page == 0 || *page == 5)) {
         *page = request == 2 ? 5 : 0;
         LOG("charm tabs: requested page %u", *page);
     }
-    *(uint8_t *)(hi0 + 0x50) = *page == 0;
-    *(uint8_t *)(hi1 + 0x50) = *page == 5;
+    int charm = *page == 5;
+    ui_move_ours(hi0, charm ? 99999 : 114);
+    ui_move_ours(hi1, charm ? 252 : 99999);
+    uint64_t count = ui_find(panel, "TouchBagCount0", 0);
+    module_t *m = main_module();
+    if (count && m && *(uint64_t *)count == (uint64_t)m->base + 0x20ba4c8) {
+        int dm_charm_used_cells(int page);
+        char text[48];
+        int n = snprintf(text, sizeof text, "%s %d / %d",
+                         charm ? "护身符" : "背包",
+                         dm_charm_used_cells(charm ? 5 : 0), 84);
+        const char *old = *(const char **)(count + 0x88);
+        if (*(uint64_t *)(count + 0x90) != (uint64_t)n || !old ||
+            memcmp(old, text, (size_t)n)) {
+            ((void *(*)(uint64_t, const char *, uint64_t))(m->base + 0x136e5c))(
+                count + 0x88, text, (uint64_t)n);
+            ((void (*)(uint64_t))(m->base + 0xadc434))(count);
+        }
+    }
 }
 
 static void ui_charm_grid_probe(uint64_t root, uint64_t frame) {

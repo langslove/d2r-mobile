@@ -1243,6 +1243,14 @@ static void c2s_obs(const uint64_t *regs) {
     tk_rd(regs[0] + 0x170, &tick, 4);
     if (regs[1] && tk_rd(regs[1] + 8, &uid, 4)) hu = 1;
     uint8_t b[512]; uint32_t n = len < 512 ? len : 512; if (!tk_rd(regs[2], b, n)) n = 0;
+    if (n == 17 && (b[0] == 0x18 || b[0] == 0x19)) {
+        void dm_charm_c2s(uint8_t *, uint64_t *, const uint8_t *, uint32_t);
+        for (int k = 0; k < g_nmod; ++k) {
+            if (strcmp(g_mod[k].name, "main")) continue;
+            dm_charm_c2s((uint8_t *)g_mod[k].base, (uint64_t *)(uintptr_t)regs, b, n);
+            break;
+        }
+    }
     if (n >= 1 && b[0] == 0x20) cube_diag_req(regs[0], regs[1], b, n);   // 合成读数 | Transmute readout
     dm_bossrush_c2s(regs[0], regs[1], b, n);
     cam_c2s(regs[0], regs[1], b, n);
