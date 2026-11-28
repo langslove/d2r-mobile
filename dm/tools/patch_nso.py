@@ -594,6 +594,11 @@ def site_obs(off, oid, word):
     emit(BLR(30))
     ret = here()
     emit(LDP_POST(29, 30, 31, 16))
+    if oid == 3 and os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1':
+        # A consumed command returns success without entering the stock dispatcher.
+        emit(0xb5000063)  # cbnz x3, +12
+        emit(0x2a1f03e0)  # mov w0, wzr
+        emit(0xd65f03c0)  # ret
     emit(word)
     emit(B(here(), off + 4))
     gates.append((ret, 'obs', oid, off))

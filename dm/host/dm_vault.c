@@ -273,16 +273,87 @@ static void charm_count_cells(uint8_t *base, uint64_t player) {
     atomic_store(&g_charm_used[1], used[1]);
 }
 
+static uint64_t charm_grid_cell(uint64_t inv, unsigned index,
+                                uint32_t x, uint32_t y) {
+    if (*(uint64_t *)(inv + 0x28) <= index) return 0;
+    uint64_t grids = *(uint64_t *)(inv + 0x20);
+    if (!grids) return 0;
+    uint64_t grid = grids + index * 0x20;
+    unsigned width = *(uint8_t *)(grid + 0x10);
+    unsigned height = *(uint8_t *)(grid + 0x11);
+    const uint64_t *cells = *(const uint64_t **)(grid + 0x18);
+    return cells && x < width && y < height ? cells[y * width + x] : 0;
+}
+
+static void charm_consume_packet(uint64_t *regs) {
+    // The diagnostic observation trampoline returns before stock dispatch.
+    regs[3] = 0;
+}
+
+static int charm_item(uint8_t *base, uint64_t item) {
+    uint32_t code = ((uint32_t (*)(uint64_t))(base + 0x570260))(item);
+    return !memcmp(&code, "cm1", 3) || !memcmp(&code, "cm2", 3) ||
+           !memcmp(&code, "cm3", 3);
+}
+
+static int charm_page_accepts(unsigned page, int charm) {
+    return page == 5 ? charm : page != 0 || !charm;
+}
+
+static int charm_transfer_to_page5(uint8_t *, uint64_t, uint64_t, uint64_t,
+                                   uint64_t, unsigned);
+
+static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
+    uint64_t game = regs[0], player = regs[1];
+    uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
+    if (!game || !inv || *(uint32_t *)inv != 0x01020304) return;
+    uint32_t id, other, page;
+    memcpy(&id, packet + 1, 4);
+    memcpy(&other, packet + 5, 4);
+    memcpy(&page, packet + (packet[0] == 0x1f ? 9 : 13), 4);
+    uint64_t dm_diag_srv_item(uint32_t);
+    if (packet[0] == 0x1f) {
+        uint64_t held = *(uint64_t *)(inv + 0x40);
+        if (!held || *(uint32_t *)(held + 8) != id) return;
+        uint64_t target = dm_diag_srv_item(other);
+        uint64_t data = target ? *(uint64_t *)(target + 0x10) : 0;
+        if (data && *(uint64_t *)(data + 0xa0) == inv) page = *(uint8_t *)(data + 0x55);
+        if (!charm_page_accepts(page, charm_item(base, held))) {
+            charm_consume_packet(regs);
+            LOG("charm reject swap: held=%u target=%u page=%u", id, other, page);
+        }
+        return;
+    }
+
+    // 0x54 carries source page at +5 and destination page at +13.
+    if (other != 4 || page != 0) return;
+    uint64_t item = dm_diag_srv_item(id);
+    uint64_t data = item ? *(uint64_t *)(item + 0x10) : 0;
+    if (!data || *(uint32_t *)(item + 0xc) != 0 ||
+        *(uint64_t *)(data + 0xa0) != inv || *(uint8_t *)(data + 0x55) != 4 ||
+        charm_page_accepts(page, charm_item(base, item))) return;
+    int (*near)(uint64_t, uint64_t, int, int) = (void *)(base + 0x650d10);
+    if (!(near(game, player, 0x10b, 0x32) & 1)) return;
+    charm_consume_packet(regs);
+    if (!charm_transfer_to_page5(base, game, player, inv, item, 4))
+        LOG("charm quick transfer refused: id=%u remains in personal stash", id);
+}
+
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
  * for the original 0x19 handler, as the reference host does. */
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
     int dm_fs_charm_diagnostic_enabled(void);
-    if (!dm_fs_charm_diagnostic_enabled() || !base || length != 17 ||
-        (packet[0] != 0x18 && packet[0] != 0x19)) return;
+    if (!dm_fs_charm_diagnostic_enabled() || !base) return;
+    if (length == 21 && (packet[0] == 0x1f || packet[0] == 0x54)) {
+        charm_other_c2s(base, regs, packet);
+        return;
+    }
+    if (length != 17 || (packet[0] != 0x18 && packet[0] != 0x19)) return;
     uint32_t id, x, y, page;
     memcpy(&id, packet + 1, 4); memcpy(&x, packet + 5, 4);
     memcpy(&y, packet + 9, 4); memcpy(&page, packet + 13, 4);
-    if (page != 5 || x >= 12 || y >= 7 || !regs[0] || !regs[1]) return;
+    if ((page != 5 && (page != 0 || packet[0] != 0x18)) ||
+        !regs[0] || !regs[1]) return;
     uint64_t game = regs[0], player = regs[1];
     uint64_t inv = *(uint64_t *)(player + 0x90);
     if (!inv || *(uint32_t *)inv != 0x01020304) return;
@@ -291,6 +362,7 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
     uint64_t held = *(uint64_t *)(inv + 0x40);
     uint64_t item = held;
     if (packet[0] == 0x19) {
+        if (x >= 12 || y >= 7) return;
         if (held || *(uint64_t *)(inv + 0x28) <= 7) return;
         uint64_t grids = *(uint64_t *)(inv + 0x20);
         if (!grids) return;
@@ -303,8 +375,32 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
     uint64_t data = *(uint64_t *)(item + 0x10);
     uint64_t pos = *(uint64_t *)(item + 0x38);
     if (!data || !pos) return;
-    uint32_t code = ((uint32_t (*)(uint64_t))(base + 0x570260))(item);
-    if (memcmp(&code, "cm1", 3) && memcmp(&code, "cm2", 3) && memcmp(&code, "cm3", 3)) return;
+    int charm = charm_item(base, item);
+    if (packet[0] == 0x18 && !charm_page_accepts(page, charm)) {
+        uint64_t occupant = charm_grid_cell(inv, page + 2, x, y);
+        LOG("charm reject: held=%u page=%u (%u,%u) occupant=%u owner=%#llx",
+            id, page, x, y, occupant ? *(uint32_t *)(occupant + 8) : 0,
+            (unsigned long long)*(uint64_t *)(data + 0xa0));
+        charm_consume_packet(regs);
+        return;
+    }
+    if (!charm || page != 5) return;
+    if (packet[0] == 0x18) {
+        charm_consume_packet(regs);
+        if (x >= 12 || y >= 7) return;
+        unsigned version = *(uint8_t *)(item + 0x1bd);
+        unsigned type = *(uint32_t *)(item + 4);
+        uint64_t tables = version >= 1 && version <= 3 ?
+            *(uint64_t *)(base + 0x2d64a18 + version * 16) : 0;
+        if (!tables || type >= *(uint32_t *)(tables + 0x15c8)) return;
+        uint64_t rows = *(uint64_t *)(tables + 0x15c0);
+        if (!rows) return;
+        const uint8_t *size = (const uint8_t *)(rows + 0x1c0ull * type + 0x11e);
+        if (!size[0] || !size[1] || x + size[0] > 12 || y + size[1] > 7) return;
+        for (uint32_t dy = 0; dy < size[1]; ++dy)
+            for (uint32_t dx = 0; dx < size[0]; ++dx)
+                if (charm_grid_cell(inv, 7, x + dx, y + dy)) return;
+    }
 
     int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
     int (*insert)(uint64_t, uint64_t, int, int, int, int) =
@@ -341,7 +437,8 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
 /* Route ordinary-inventory charms to page 5 in the save-blocked diagnostic. */
 static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) {
     int dm_fs_charm_diagnostic_enabled(void);
-    if (!dm_fs_charm_diagnostic_enabled()) return;
+    static int seeded;
+    if (seeded || !dm_fs_charm_diagnostic_enabled()) return;
     const char *enabled = getenv("DM_CHARM_TRANSFER_PROBE");
     if (!enabled || strcmp(enabled, "1")) return;
     uint64_t inv = *(uint64_t *)(player + 0x90);
@@ -364,30 +461,35 @@ static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) 
         item = *(uint64_t *)(data + 0xb0);
     }
     if (!candidate || item) return;
+    if (charm_transfer_to_page5(base, game, player, inv, candidate, 0)) seeded = 1;
+}
+
+static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player,
+                                   uint64_t inv, uint64_t candidate, unsigned source_page) {
     uint32_t cls = *(uint32_t *)(player + 4);
     uint8_t version = *(uint8_t *)(candidate + 0x1bd);
-    if (cls > 7 || version < 1 || version > 3) return;
+    if (cls > 7 || version < 1 || version > 3) return 0;
     uint64_t tables = *(uint64_t *)(base + 0x2d64a18 + version * 16);
-    if (!tables) return;
+    if (!tables) return 0;
     uint32_t type = *(uint32_t *)(candidate + 4);
-    if (type >= *(uint32_t *)(tables + 0x15c8)) return;
+    if (type >= *(uint32_t *)(tables + 0x15c8)) return 0;
 
     int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
-    if (region < 0 || region >= 30) return;
+    if (region < 0 || region >= 30) return 0;
     uint64_t regions = *(uint64_t *)(tables + 0x15a8);
     uint64_t rows = *(uint64_t *)(tables + 0x15c0);
-    if (!regions || !rows) return;
+    if (!regions || !rows) return 0;
     const uint8_t *geometry = (const uint8_t *)(regions + region * 0xf0 + 0x10);
     const uint8_t *size = (const uint8_t *)(rows + type * 0x1c0 + 0x11e);
     uint64_t pos = *(uint64_t *)(candidate + 0x38);
-    if (!pos) return;
+    if (!pos) return 0;
     int old_x = *(int32_t *)(pos + 0x10);
     int old_y = *(int32_t *)(pos + 0x14);
     if (geometry[0] != 12 || geometry[1] != 7 || !size[0] || !size[1] ||
         size[0] > geometry[0] || size[1] > geometry[1]) {
         LOG("charm transfer: region %d geometry %ux%u cannot accept %ux%u",
             region, geometry[0], geometry[1], size[0], size[1]);
-        return;
+        return 0;
     }
 
     typedef uint64_t (*grid_fn)(uint64_t, int, const uint8_t *);
@@ -395,7 +497,7 @@ static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) 
     uint64_t cells = grid ? *(uint64_t *)(grid + 0x18) : 0;
     if (!cells) {
         LOG("charm transfer: native grid 7 unavailable");
-        return;
+        return 0;
     }
     const uint64_t *occupancy = (const uint64_t *)cells;
     int dest_x = -1, dest_y = -1;
@@ -411,13 +513,15 @@ static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) 
             break;
         }
     }
-    if (dest_y < 0) return;
+    if (dest_y < 0) return 0;
 
-    ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
-        *(uint8_t *)(game + 0x106), candidate, player, 0);
+    if (!source_page)
+        ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
+            *(uint8_t *)(game + 0x106), candidate, player, 0);
     int placed = ((int (*)(uint64_t, uint64_t, int, int, int, int))(base + 0x560740))(
         inv, candidate, dest_x, dest_y, 7, region);
     uint64_t data = *(uint64_t *)(candidate + 0x10);
+    if (!placed && source_page) return 0;
     if (!placed || !data || *(uint64_t *)(data + 0xa0) != inv) {
         LOG("charm transfer: insertion failed; closing diagnostic with saves blocked");
         _Exit(EXIT_FAILURE);
@@ -426,13 +530,14 @@ static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) 
     *(uint32_t *)(candidate + 0xc) = 0;
     typedef void (*notify_fn)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t);
     notify_fn notify = (notify_fn)(base + 0x642f70);
-    notify(game, player, candidate, 0x20, 4, 0, 0, old_y, (uint64_t)old_x);
+    notify(game, player, candidate, 0x20, 4, 0, source_page, old_y, (uint64_t)old_x);
     notify(game, player, candidate, 1, 2, 0, 5, 0,
            (uint64_t)dest_x | (uint64_t)dest_y << 16);
     ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
     ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
     LOG("charm transfer: id=%u inserted at page 5 (%d,%d)",
         *(uint32_t *)(candidate + 8), dest_x, dest_y);
+    return 1;
 }
 
 void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍（diag.c hud_tick）；不在局内 player 为 0 | Server tick (hud_tick in diag.c); player is 0 when not in a run

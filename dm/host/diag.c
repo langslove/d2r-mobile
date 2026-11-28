@@ -1243,7 +1243,8 @@ static void c2s_obs(const uint64_t *regs) {
     tk_rd(regs[0] + 0x170, &tick, 4);
     if (regs[1] && tk_rd(regs[1] + 8, &uid, 4)) hu = 1;
     uint8_t b[512]; uint32_t n = len < 512 ? len : 512; if (!tk_rd(regs[2], b, n)) n = 0;
-    if (n == 17 && (b[0] == 0x18 || b[0] == 0x19)) {
+    if ((n == 17 && (b[0] == 0x18 || b[0] == 0x19)) ||
+        (n == 21 && (b[0] == 0x1f || b[0] == 0x54))) {
         void dm_charm_c2s(uint8_t *, uint64_t *, const uint8_t *, uint32_t);
         for (int k = 0; k < g_nmod; ++k) {
             if (strcmp(g_mod[k].name, "main")) continue;

@@ -2457,8 +2457,8 @@ static void ui_charm_tabs_pump(uint64_t root) {
     uint64_t cube = ui_panel(root, "HoradricCubeLayout");
     int paired = (stash && *(uint8_t *)(stash + 0x50)) ||
                  (cube && *(uint8_t *)(cube + 0x50));
-    atomic_store(&g_charm_pad_active, info.valid && !info.holding && !paired);
-    if (request && info.valid && !info.holding && (*page == 0 || *page == 5)) {
+    atomic_store(&g_charm_pad_active, info.valid && !paired);
+    if (request && info.valid && (*page == 0 || *page == 5)) {
         *page = request == 2 ? 5 : 0;
         LOG("charm tabs: requested page %u", *page);
     }
