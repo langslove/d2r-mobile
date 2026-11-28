@@ -34,6 +34,13 @@ android {
     ndkVersion '29.0.14206865'
     defaultConfig {
         applicationId project.findProperty('dmAppId') ?: 'com.xiaoboluo.d2r'
+        def stockMainHash = '976ced41d8ecae391937d35a577ed044aac1668f6a4043e0b71f83c0549bbd27'
+        def diagnosticHash = project.findProperty('dmCharmDiagnosticMainSha256')
+        if (diagnosticHash != null && (applicationId != 'com.xiaoboluo.d2r.charmdiagnostic' ||
+                !(diagnosticHash ==~ /[0-9a-f]{64}/))) {
+            throw new GradleException('Diagnostic main SHA-256 requires the isolated charm application ID')
+        }
+        buildConfigField 'String', 'DM_MAIN_SHA256', groovy.json.JsonOutput.toJson(diagnosticHash ?: stockMainHash)
         buildConfigField 'String', 'DM_IMPORT_DIRECTORY', groovy.json.JsonOutput.toJson(project.findProperty('dmImportDirectory') ?: 'S2X/D2R Mobile')
         // 产物代号（dm/PRODUCT 首行）：导入包的 pack_info.txt 要与它相同（DmActivity.ensureImported）
         // Product code (first line of dm/PRODUCT): an import pack's pack_info.txt must match it (DmActivity.ensureImported)

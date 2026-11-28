@@ -239,9 +239,95 @@ static void item_dump(uint8_t *b, uint64_t player) {
         uint64_t u = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))(b + 0x45f5f0))((uint64_t)(uintptr_t)(b + 0x2d603a0), uid & 0x7f, uid, 0);
         snprintf(who, sizeof who, "附属单位 %u（类 %u）", uid, *(uint8_t *)(en + 0xa)); item_dump_list(b, u, who); }
 }
+/* One-shot transfer for a disposable character with an empty charm page. */
+static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) {
+    int dm_fs_charm_diagnostic_enabled(void);
+    static int reported;
+    if (reported || !dm_fs_charm_diagnostic_enabled()) return;
+    const char *enabled = getenv("DM_CHARM_TRANSFER_PROBE");
+    if (!enabled || strcmp(enabled, "1")) return;
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint32_t *)inv != 0x01020304) return;
+
+    uint64_t item = *(uint64_t *)(inv + 0x10);
+    uint64_t candidate = 0;
+    unsigned i = 0;
+    for (; item && i < 2048; ++i) {
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        if (!data || *(uint8_t *)(data + 0x55) == 5) return;
+        if (*(uint32_t *)item == 4 && *(uint32_t *)(item + 0xc) == 0 &&
+            *(uint8_t *)(data + 0x55) == 0 && *(uint64_t *)(data + 0xa0) == inv) {
+            uint32_t code = ((uint32_t (*)(uint64_t))(base + 0x570260))(item);
+            if (!memcmp(&code, "cm1", 3) || !memcmp(&code, "cm2", 3) ||
+                !memcmp(&code, "cm3", 3)) {
+                if (!candidate) candidate = item;
+            }
+        }
+        item = *(uint64_t *)(data + 0xb0);
+    }
+    if (!candidate || item) return;
+    uint32_t cls = *(uint32_t *)(player + 4);
+    uint8_t version = *(uint8_t *)(candidate + 0x1bd);
+    if (cls > 7 || version < 1 || version > 3) return;
+    uint64_t tables = *(uint64_t *)(base + 0x2d64a18 + version * 16);
+    if (!tables) return;
+    uint32_t type = *(uint32_t *)(candidate + 4);
+    if (type >= *(uint32_t *)(tables + 0x15c8)) return;
+
+    int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
+    if (region < 0 || region >= 30) return;
+    uint64_t regions = *(uint64_t *)(tables + 0x15a8);
+    uint64_t rows = *(uint64_t *)(tables + 0x15c0);
+    if (!regions || !rows) return;
+    const uint8_t *geometry = (const uint8_t *)(regions + region * 0xf0 + 0x10);
+    const uint8_t *size = (const uint8_t *)(rows + type * 0x1c0 + 0x11e);
+    uint64_t pos = *(uint64_t *)(candidate + 0x38);
+    if (!pos) return;
+    int old_x = *(int32_t *)(pos + 0x10);
+    int old_y = *(int32_t *)(pos + 0x14);
+    reported = 1;
+    if (geometry[0] != 12 || geometry[1] != 7 || !size[0] || !size[1] ||
+        size[0] > geometry[0] || size[1] > geometry[1]) {
+        LOG("charm transfer: region %d geometry %ux%u cannot accept %ux%u",
+            region, geometry[0], geometry[1], size[0], size[1]);
+        return;
+    }
+
+    typedef uint64_t (*grid_fn)(uint64_t, int, const uint8_t *);
+    uint64_t grid = ((grid_fn)(base + 0x55ff70))(inv, 7, geometry);
+    uint64_t cells = grid ? *(uint64_t *)(grid + 0x18) : 0;
+    if (!cells) {
+        LOG("charm transfer: native grid 7 unavailable");
+        return;
+    }
+    for (int cell = 0; cell < 12 * 7; ++cell)
+        if (((const uint64_t *)cells)[cell]) return;
+
+    // An empty 12x7 grid has room at (0,0) after the size checks above.
+    ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
+        *(uint8_t *)(game + 0x106), candidate, player, 0);
+    int placed = ((int (*)(uint64_t, uint64_t, int, int, int, int))(base + 0x560740))(
+        inv, candidate, 0, 0, 7, region);
+    uint64_t data = *(uint64_t *)(candidate + 0x10);
+    if (!placed || !data || *(uint64_t *)(data + 0xa0) != inv) {
+        LOG("charm transfer: insertion failed; closing diagnostic with saves blocked");
+        _Exit(EXIT_FAILURE);
+    }
+    *(uint8_t *)(data + 0x55) = 5;
+    *(uint32_t *)(candidate + 0xc) = 0;
+    typedef void (*notify_fn)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t);
+    notify_fn notify = (notify_fn)(base + 0x642f70);
+    notify(game, player, candidate, 0x20, 4, 0, 0, old_y, (uint64_t)old_x);
+    notify(game, player, candidate, 1, 2, 0, 5, 0, 0);
+    ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+    ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
+    LOG("charm transfer: id=%u inserted at page 5 (0,0)", *(uint32_t *)(candidate + 8));
+}
+
 void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍（diag.c hud_tick）；不在局内 player 为 0 | Server tick (hud_tick in diag.c); player is 0 when not in a run
     static uint64_t lastp;
     if (!player) { lastp = 0; g_loaded = 0; return; }
+    charm_transfer_probe(b, G, player);
     { static int done; const char *e = getenv("DM_TEST_ITEM_DUMP"); if (e && !done && *(uint32_t *)(G + 0x170) >= (uint32_t)atoi(e)) { done = 1; item_dump(b, player); } }
     if (player != lastp) { lastp = player; pthread_mutex_lock(&g_vmu); const char *nm = vault_name(b); g_loaded = nm != NULL; if (nm) { strlcpy(g_vname, nm, sizeof g_vname); vault_load(nm); } else vault_clear(); pthread_mutex_unlock(&g_vmu); atomic_fetch_add(&g_vgen, 1); }   // 进局（换了玩家单位）读一次 | Read once on entering a run (the player unit changed)
     { uint32_t dq = atomic_exchange(&g_desc_req, 0); if (dq) { pthread_mutex_lock(&g_vmu); vault_desc(b, G, player, dq); pthread_mutex_unlock(&g_vmu); } }

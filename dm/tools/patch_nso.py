@@ -992,6 +992,45 @@ if RULE_RUN:
         0x52800062, 0x51000849, B(a+20,0x6c6584)],
         'touch-run-v4：原通用合法移动仅player0请求Walk2规范为Run3，非player与其它请求保原，w8/原资格不改')
 
+# Diagnostic only: these sites change page semantics but do not persist page 5.
+# hle_fs.c rejects commits whenever the snapshot site differs from stock.
+if os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1' and NAME == 'main':
+    if BUILD_ID != 'db0507f36b84200ac05f75d76ed5026f':
+        raise SystemExit('charm page 5 diagnostic: unsupported main build')
+    charm_sites = (0x46ad48, 0x46bde8, 0x473c64, 0x474014, 0x578c98,
+                   0x643a34, 0x64b464, 0x6bd594, 0x7ed8fc)
+    expected = {0x64903c: 0x14000002, 0x649040: 0x52801fe8}
+    expected.update(dict.fromkeys(charm_sites, 0x39415508))
+    for off, word in expected.items():
+        assert struct.unpack_from('<I', IMG, off)[0] == word, f'charm diagnostic original word at {off:#x}'
+
+    def charm_branch(off, why):
+        new = B(off, here())
+        cuts.append((off, IMG[off:off+4].hex(), struct.pack('<I', new).hex(), why, 'diagnostic'))
+        struct.pack_into('<I', IMG, off, new)
+
+    def emit_page_test(on_other, on_five, keep_five):
+        # XOR the two bits of 5, then CBZ. Only w8 is touched and NZCV is preserved.
+        emit(0x52000108)  # eor w8,w8,#1
+        emit(0x521e0108)  # eor w8,w8,#4
+        emit(0x34000088)  # cbz w8, matching path (+16)
+        emit(0x521e0108)
+        emit(0x52000108)
+        emit(B(here(), on_other))
+        if keep_five:
+            emit(0x528000a8)  # mov w8,#5
+        emit(B(here(), on_five))
+
+    charm_branch(0x64903c, 'charm page 5: skip item in inventory snapshot')
+    emit_page_test(0x649044, 0x6490d0, keep_five=True)
+    charm_branch(0x649040, 'charm page 5: preserve snapshot null-item fallback')
+    emit(expected[0x649040])
+    emit(B(here(), 0x649044))
+    for off in charm_sites:
+        charm_branch(off, 'charm page 5: read page 5 as page 0 for charm eligibility')
+        emit(expected[off])
+        emit_page_test(off + 4, off + 4, keep_five=False)
+
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
 open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)

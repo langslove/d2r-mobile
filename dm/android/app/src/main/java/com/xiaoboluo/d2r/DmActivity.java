@@ -357,7 +357,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
                 for (int count; (count = stream.read(buffer)) != -1;) sha.update(buffer, 0, count);
                 StringBuilder hash = new StringBuilder();
                 for (byte value : sha.digest()) hash.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-                if (!hash.toString().equals("976ced41d8ecae391937d35a577ed044aac1668f6a4043e0b71f83c0549bbd27")) {
+                if (!hash.toString().equals(BuildConfig.DM_MAIN_SHA256)) {
                     showStartError("Rumble patch: main image SHA-256 mismatch");
                     return;
                 }

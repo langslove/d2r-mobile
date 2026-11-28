@@ -190,7 +190,18 @@ int dm_ui_mouse_hover_now(float nx, float ny) {
     return ok;
 }
 int dm_ui_free_cursor(void) { return atomic_load(&g_free_pub); }   // 当前页有没有自由光标（物品栏 / 技能树 / 属性页这类） | Whether the current page has a free cursor (pages such as inventory / skill tree / attributes)
+static atomic_int g_charm_tab_request;
+static atomic_int g_charm_pad_active;
+
 void dm_cursor_apply(uint64_t *buttons, int32_t *lx, int32_t *ly) {
+    static uint64_t previous_shoulders;
+    uint64_t shoulders = *buttons & (DM_BTN_L | DM_BTN_R);
+    uint64_t pressed = shoulders & ~previous_shoulders;
+    previous_shoulders = shoulders;
+    if (atomic_load(&g_charm_pad_active) && pressed) {
+        atomic_store(&g_charm_tab_request, (pressed & DM_BTN_R) ? 2 : 1);
+        *buttons &= ~pressed;
+    }
     cursor_apply(buttons, lx, ly);
     // 装备对比（单击装备 = 自己的说明 + 身上那件并排，不加手势不加按钮）：原版是「按住来比较」，触摸没有按住的键——
     // 有物品区的面板开着期间一直开着对比位（dm_item_compare，不经手柄键、不翻页签），说明框出来时就并排带上身上同部位那件；面板关了收掉
@@ -2414,6 +2425,81 @@ static void ui_pages_pump(module_t *m, uint64_t root) {   // 个人页上把自�
 // so the wide frame is a WideBackground added separately in the layout (392 wider than the original frame, placed after Background). The game ignores visible in the layout, so the wide frame normally sits off screen (x 99999).
 // While the stash is open: the wide frame moves to -196 (196 out on each side, still centered overall), the old frame is not drawn, the stash panel moves left 196 and widens by 392, the inventory panel moves right 196, and the two title texts and the cursor bounds follow; closing restores it.
 // Rect +0x70 x, +0x78 width; after changing, call vtable +0x10 to re-layout (same as the safe-area portrait move). A value that is not what we last wrote = the panel was rebuilt or the game re-laid it out, so the current value is taken as the original
+// One controlled page-0 -> page-5 -> page-0 probe. Only the view selector
+// changes. The guest retains all item ownership and replication.
+static void ui_charm_tabs_pump(uint64_t root) {
+    int dm_fs_charm_diagnostic_enabled(void);
+    if (!dm_fs_charm_diagnostic_enabled()) return;
+    uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
+    if (!panel || !*(uint8_t *)(panel + 0x50)) {
+        atomic_store(&g_charm_tab_request, 0);
+        atomic_store(&g_charm_pad_active, 0);
+        return;
+    }
+    uint64_t grid = ui_find(panel, "grid", 0);
+    uint64_t hi0 = ui_find(panel, "TouchBagHi0", 0);
+    uint64_t hi1 = ui_find(panel, "TouchBagHi1", 0);
+    if (!grid || !hi0 || !hi1) {
+        atomic_store(&g_charm_pad_active, 0);
+        return;
+    }
+    uint8_t *page = (uint8_t *)(grid + 0x630);
+    int request = atomic_exchange(&g_charm_tab_request, 0);
+    dm_hud_info info;
+    dm_hud_get(&info);
+    atomic_store(&g_charm_pad_active, info.valid && !info.holding);
+    if (request && info.valid && !info.holding && (*page == 0 || *page == 5)) {
+        *page = request == 2 ? 5 : 0;
+        LOG("charm tabs: requested page %u", *page);
+    }
+    *(uint8_t *)(hi0 + 0x50) = *page == 0;
+    *(uint8_t *)(hi1 + 0x50) = *page == 5;
+}
+
+static void ui_charm_grid_probe(uint64_t root, uint64_t frame) {
+    int dm_fs_charm_diagnostic_enabled(void);
+    if (!dm_fs_charm_diagnostic_enabled()) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("DM_CHARM_PROBE_PAGE5");
+        enabled = value && !strcmp(value, "1");
+    }
+    if (!enabled) return;
+    static dm_wref ref;
+    static uint64_t start;
+    static int phase;
+    if (phase == 2) return;
+    uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
+    uint64_t grid = panel ? ui_find(panel, "grid", 0) : 0;
+    if (!grid || !*(uint8_t *)(grid + 0x50)) return;
+    if (dm_wref_get(&ref) != grid) {
+        if (phase) {
+            LOG("charm grid probe: inventory rebuilt; stopping");
+            phase = 2;
+            return;
+        }
+        dm_wref_set(&ref, grid);
+        start = frame;
+        LOG("charm grid probe: grid=%#llx initial page=%u",
+            (unsigned long long)grid, *(uint8_t *)(grid + 0x630));
+    }
+    if (frame - start < 180) return;
+    dm_hud_info info;
+    dm_hud_get(&info);
+    if (!info.valid || info.holding) return;
+    uint8_t *page = (uint8_t *)(grid + 0x630);
+    uint8_t expected = phase ? 5 : 0;
+    if (*page != expected) {
+        LOG("charm grid probe: expected page %u, observed %u; stopping", expected, *page);
+        phase = 2;
+        return;
+    }
+    *page = phase ? 0 : 5;
+    LOG("charm grid probe: selector %u -> %u", expected, *page);
+    start = frame;
+    phase++;
+}
+
 static void ui_widestash_pump(uint64_t root) {
     uint64_t bank = ui_panel(root, "BankExpansionLayout"); int on = bank && has_visible_leaf(bank, 1); static int was = -1; g_mv_want[MV_WIDE] = on;
     if (!on && !was && !mv_count(MV_WIDE)) return;   // 关着且已还原：每帧只扫根下一层 | Closed and already restored: only scan one level under the root each frame
@@ -2954,7 +3040,7 @@ void dm_ui_mouse_pump(void) {   // 游戏取手柄处调（hle_hid fill，主线
                 else fix = 0; }
             if (th) { ui_auto_key(th); tnext = fr + 8; } } } }
     { module_t *pm = main_module(); uint64_t proot = 0; if (pm) { memcpy(&proot, pm->base + 0x2f05458, 8); int32_t pw = *(int32_t *)(pm->base + 0x211da38), phh = *(int32_t *)(pm->base + 0x211da3c);
-        static uint64_t pf = UINT64_MAX; if (proot && pw > 0 && phh > 0 && pf != fr) { pf = fr; { static int dd; const char *dn; if (!dd && (dn = getenv("DM_UI_DUMP")) && atomic_load(&g_taps_base) && fr >= atomic_load(&g_taps_base) + (getenv("DM_UI_DUMP_AT") ? atoi(getenv("DM_UI_DUMP_AT")) : 45)) { dd = 1; ui_dump(proot, 0, dn, 0, pm); } } int tm = ui_touch_mode(); if (tm) ui_wtap_pump(pm, proot, pw, phh); if (tm) ui_long_pump(); ui_target_pump(pm, fr); if (tm) ui_use_pump(); if (tm) ui_buy_pump(pw, phh); ui_item_pump(proot, pw, phh); ui_ptr_pump(pm, proot, pw, phh); if (tm) ui_drag_pump(pm, proot, pw, phh); UI_MOUSE_ITEM_PUMPS(pm, proot, pw, phh); { int lu = atomic_load(&g_load_up); dm_uiscreen_set_ingame(ui_panel(proot, "HUDPanel") && !(lu < 0 ? ui_find(proot, "LoadScreenPanel", 0) != 0 : lu)); } ui_safe_pump(pm, proot, fr); ui_lift_pump(proot, fr); ui_note_dock_pump(proot); ui_trove_tabs_pump(pm, proot, fr); ui_minimap_pump(pm, proot, pw, phh, fr); ui_map_pump(pm, proot); ui_map_geom_pump(pm, proot); ui_boss_pct_pump(pm, proot); ui_npcdlg_pump(proot); ui_map_center(pm, proot, *(volatile int32_t *)(pm->base + 0x2d5c748)); if (tm) ui_bind_pump(proot, fr); if (tm) swaptab_pump(proot); if (tm) ui_mercpg_pump(pm, proot, fr); ui_widestash_pump(proot); mv_audit_pump(proot, fr); ui_pages_pump(pm, proot); } } }
+        static uint64_t pf = UINT64_MAX; if (proot && pw > 0 && phh > 0 && pf != fr) { pf = fr; { static int dd; const char *dn; if (!dd && (dn = getenv("DM_UI_DUMP")) && atomic_load(&g_taps_base) && fr >= atomic_load(&g_taps_base) + (getenv("DM_UI_DUMP_AT") ? atoi(getenv("DM_UI_DUMP_AT")) : 45)) { dd = 1; ui_dump(proot, 0, dn, 0, pm); } } int tm = ui_touch_mode(); if (tm) ui_wtap_pump(pm, proot, pw, phh); if (tm) ui_long_pump(); ui_target_pump(pm, fr); if (tm) ui_use_pump(); if (tm) ui_buy_pump(pw, phh); ui_item_pump(proot, pw, phh); ui_ptr_pump(pm, proot, pw, phh); if (tm) ui_drag_pump(pm, proot, pw, phh); UI_MOUSE_ITEM_PUMPS(pm, proot, pw, phh); { int lu = atomic_load(&g_load_up); dm_uiscreen_set_ingame(ui_panel(proot, "HUDPanel") && !(lu < 0 ? ui_find(proot, "LoadScreenPanel", 0) != 0 : lu)); } ui_safe_pump(pm, proot, fr); ui_lift_pump(proot, fr); ui_note_dock_pump(proot); ui_trove_tabs_pump(pm, proot, fr); ui_minimap_pump(pm, proot, pw, phh, fr); ui_map_pump(pm, proot); ui_map_geom_pump(pm, proot); ui_boss_pct_pump(pm, proot); ui_npcdlg_pump(proot); ui_map_center(pm, proot, *(volatile int32_t *)(pm->base + 0x2d5c748)); if (tm) ui_bind_pump(proot, fr); if (tm) swaptab_pump(proot); if (tm) ui_mercpg_pump(pm, proot, fr); ui_widestash_pump(proot); ui_charm_grid_probe(proot, fr); ui_charm_tabs_pump(proot); mv_audit_pump(proot, fr); ui_pages_pump(pm, proot); } } }
     if (atomic_load(&g_fe_name_open) && atomic_load(&g_ut_phase) == 2) {   // 起名页：点输入框（底板 / 文本框）= 重新弹系统键盘，不发鼠标点击 | naming page: tapping the input box (backplate / text box) = pop up the system keyboard again, no mouse click is sent
         module_t *nm = main_module(); uint64_t nroot = 0; if (nm) memcpy(&nroot, nm->base + 0x2f05458, 8); uint64_t pn = nroot ? ui_find(nroot, "CharacterCreateNamePanel", 0) : 0;
         if (pn && nm) { int32_t w = *(int32_t *)(nm->base + 0x211da38), h = *(int32_t *)(nm->base + 0x211da3c); uint64_t v = atomic_load(&g_ut_xy);
@@ -3114,6 +3200,10 @@ static void sel_keep(const char *cat, const char *act) {
     LOG("选角：确认的是「%s」，原版重排后当前成了「%s」（被选者没排到第一行）→ 已按名字设回第 %lld 行", want, nm ? nm : "", (long long)at);
 }
 void dm_ui_on_uimsg(const char *cat, const char *act, const char *arg) {
+    if (arg && !strcmp(cat, "PanelManager") && !strcmp(act, "ClosePanel")) {
+        if (!strcmp(arg, "TouchBagTab0")) atomic_store(&g_charm_tab_request, 1);
+        if (!strcmp(arg, "TouchBagTab1")) atomic_store(&g_charm_tab_request, 2);
+    }
     sel_keep(cat, act);
     // 位置守卫自检的四条路：关面板 / 切页签 / 退出到前端（切后台由前端 dm_ui_lifecycle 报）
     // The four paths of the position guard self-check: closing a panel / switching tabs / exiting to the front end (going to the background is reported by the front end's dm_ui_lifecycle)

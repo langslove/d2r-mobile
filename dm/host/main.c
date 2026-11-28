@@ -152,6 +152,19 @@ static void host_preload(int argc, char **argv) {
     if (i < argc && !strcmp(argv[i], "--")) for (i++; i < argc && g_argc < 63; i++) g_argv[g_argc++] = argv[i];
     if (!n) { names[n++] = "main"; names[n++] = "sdk"; }
     load_modules(argv[1], names, n);
+    // Page-5-filtered snapshots have no transactional sidecar in this build.
+    const size_t snapshot_site = 0x64903c;
+    for (int i = 0; i < g_nmod; i++) {
+        const module_t *module = &g_mod[i];
+        if (strcmp(module->name, "main") || module->text_end < snapshot_site + sizeof(uint32_t))
+            continue;
+        uint32_t instruction;
+        memcpy(&instruction, module->base + snapshot_site, sizeof instruction);
+        if (instruction != 0x14000002) {
+            void dm_fs_charm_diagnostic(void);
+            dm_fs_charm_diagnostic();
+        }
+    }
     uint64_t ta = now_ns();
     probe_install();   // DM_PROBE 探针（诊断用） | DM_PROBE probes (for diagnostics)
     ticks_install();   // DM_TICKS 逐拍状态哈希（拍入口观测门） | DM_TICKS per-tick state hash (tick-entry observation gate)
