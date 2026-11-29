@@ -65,7 +65,15 @@ android {
         storeFile file(releaseKey); storeType 'pkcs12'
         storePassword System.getenv('DM_ANDROID_KEY_PASS'); keyAlias System.getenv('DM_ANDROID_KEY_ALIAS'); keyPassword System.getenv('DM_ANDROID_KEY_PASS')
     } }
-    buildTypes { release { minifyEnabled false; if (releaseKey) signingConfig signingConfigs.release } }
+    buildTypes {
+        debug {
+            if (project.hasProperty('dmPotionDiagnostic')) {
+                applicationIdSuffix '.potiondiag'
+                versionNameSuffix ' Potion Diagnostic'
+                buildConfigField 'String', 'DM_IMPORT_DIRECTORY', '"S2X/D2R Mobile Potion Diagnostic"'
+            }
+        }
+        release { minifyEnabled false; if (releaseKey) signingConfig signingConfigs.release } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 tasks.named('preBuild').configure { dependsOn(generateStartupStrings, generateLauncherIcon) }
