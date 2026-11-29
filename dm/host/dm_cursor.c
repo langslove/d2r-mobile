@@ -193,6 +193,28 @@ int dm_ui_free_cursor(void) { return atomic_load(&g_free_pub); }   // 当前页�
 static atomic_int g_charm_tab_request;
 static atomic_int g_charm_pad_active;
 
+static void charm_quick_drop_key(uint64_t *buttons) {
+    static int down, consumed;
+    int pressed = (*buttons & DM_BTN_Y) != 0;
+    if (!pressed) { down = consumed = 0; return; }
+    if (!down) {
+        down = 1;
+        int dm_fs_charm_diagnostic_enabled(void);
+        dm_hud_info hud;
+        dm_hud_get(&hud);
+        dm_cursor_item_info item;
+        module_t *main = main_module();
+        if (dm_fs_charm_diagnostic_enabled() && main && hud.valid && !hud.holding &&
+            dm_cursor_item(&item) && item.page == 5 && !memcmp(item.code, "cm", 2)) {
+            uint8_t drop[5] = { 0x17 };
+            memcpy(drop + 1, &item.id, sizeof item.id);
+            ((void (*)(const uint8_t *, int))(main->base + 0x2ceab0))(drop, sizeof drop);
+            consumed = 1;
+        }
+    }
+    if (consumed) *buttons &= ~DM_BTN_Y;
+}
+
 void dm_cursor_apply(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     static uint64_t previous_shoulders, consumed_shoulders;
     const uint64_t left = DM_BTN_ZL;
@@ -206,6 +228,7 @@ void dm_cursor_apply(uint64_t *buttons, int32_t *lx, int32_t *ly) {
         consumed_shoulders |= pressed;
     }
     *buttons &= ~consumed_shoulders;
+    charm_quick_drop_key(buttons);
     cursor_apply(buttons, lx, ly);
     // 装备对比（单击装备 = 自己的说明 + 身上那件并排，不加手势不加按钮）：原版是「按住来比较」，触摸没有按住的键——
     // 有物品区的面板开着期间一直开着对比位（dm_item_compare，不经手柄键、不翻页签），说明框出来时就并排带上身上同部位那件；面板关了收掉

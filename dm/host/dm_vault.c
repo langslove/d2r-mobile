@@ -352,6 +352,52 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
         LOG("charm quick transfer refused: id=%u remains on page %u", id, other);
 }
 
+static void charm_drop_page5(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
+    uint64_t game = regs[0], player = regs[1];
+    uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
+    if (!game || !inv || *(uint32_t *)inv != 0x01020304 || *(uint64_t *)(inv + 0x40)) return;
+    uint32_t id;
+    memcpy(&id, packet + 1, sizeof id);
+    uint64_t dm_diag_srv_item(uint32_t);
+    uint64_t item = dm_diag_srv_item(id);
+    uint64_t data = item ? *(uint64_t *)(item + 0x10) : 0;
+    if (!data || *(uint32_t *)(item + 0xc) || *(uint8_t *)(data + 0x55) != 5 ||
+        *(uint64_t *)(data + 0xa0) != inv || !charm_item(base, item)) return;
+
+    charm_consume_packet(regs);
+    uint64_t path = *(uint64_t *)(player + 0x38);
+    uint64_t item_pos = *(uint64_t *)(item + 0x38);
+    uint64_t room = path ? *(uint64_t *)(path + 0x20) : 0;
+    if (!room || !item_pos) return;
+
+    // Use the same free-ground search and world placement as native packet 0x17.
+    // Reserve the destination before detaching the item from its grid.
+    uint64_t origin[2] = {0};
+    int xy[2] = {0};
+    ((void (*)(uint64_t, void *))(base + 0x5c84f0))(player, origin);
+    room = ((uint64_t (*)(uint64_t, uint64_t, void *, int *, int))
+            (base + 0x6529e0))(game, room, origin, xy, 1);
+    if (!room) return;
+
+    int x = *(int32_t *)(item_pos + 0x10), y = *(int32_t *)(item_pos + 0x14);
+    ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
+        *(uint8_t *)(game + 0x106), item, player, 0);
+    ((void (*)(uint64_t))(base + 0x55e430))(item);
+    ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, int))
+     (base + 0x642f70))(game, player, item, 0x20, 4, 0, 5, y, x);
+    *(uint32_t *)(data + 0x18) &= ~0x4000u;
+    *(uint8_t *)(data + 0x55) = 0xff;
+    *(uint8_t *)(data + 0x54) = 0;
+    ((void (*)(uint64_t, int))(base + 0x5ca8a0))(item, 3);
+    *(int32_t *)(item_pos + 0x10) = 0;
+    *(int32_t *)(item_pos + 0x14) = 0;
+    ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, int, int))
+     (base + 0x659f90))(game, player, item, room, xy[0], xy[1]);
+    ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+    ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
+    LOG("charm drop: id=%u from page 5", id);
+}
+
 static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
 
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
@@ -359,6 +405,10 @@ static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled() || !base) return;
+    if (length == 5 && packet[0] == 0x17) {
+        charm_drop_page5(base, regs, packet);
+        return;
+    }
     if (length == 17 && packet[0] == 0x16) {
         charm_pick_ground(base, regs, packet);
         return;

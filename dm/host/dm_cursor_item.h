@@ -8,6 +8,7 @@ enum { DM_ITEM_AT_NONE, DM_ITEM_AT_INVENTORY, DM_ITEM_AT_BELT, DM_ITEM_AT_EQUIP,
 typedef struct {
     uint32_t id, cls;       // 物品单位 id、物品表行号 | Item unit id, item table row number
     char code[4];           // 物品码（去尾空格，如 "hp1"、"box"），以 0 结尾 | Item code (trailing spaces removed, e.g. "hp1", "box"), 0-terminated
+    int page;               // Native item grid page, for ordinary grid widgets.
     int container;          // DM_ITEM_AT_*
     int potion, scroll, book;   // 物品类型（游戏的类型归属函数）：药水 / 卷轴 / 书 | Item type (the game's type membership function): potion / scroll / book
     int beltable;           // 类型上可放腰带（物品类型表的腰带标志） | Beltable by type (the belt flag in the item type table)

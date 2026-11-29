@@ -36,6 +36,7 @@ int dm_cursor_item(dm_cursor_item_info *out) {
     out->id = *(uint32_t *)(item + 8); out->cls = *(uint32_t *)(item + 4);
     uint32_t code = ((uint32_t (*)(uint64_t))(b + 0x570260))(item);
     for (int i = 0; i < 3; i++) { char c = (char)(code >> (8 * i)); out->code[i] = c == ' ' ? 0 : c; }
+    out->page = vt == 0x2089ab8 ? *(uint8_t *)(w + 0x630) : -1;
     if (vt == 0x2088fc8) out->container = DM_ITEM_AT_BELT;
     else if (vt == 0x2089fa0) out->container = DM_ITEM_AT_EQUIP;
     else if (vt == 0x20892f8) out->container = DM_ITEM_AT_STASH;
