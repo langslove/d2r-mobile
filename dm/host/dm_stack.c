@@ -117,6 +117,67 @@ static void remove_staged(uint8_t *base, uint64_t game, uint64_t player,
     destroy(base, game, item);
 }
 
+typedef struct {
+    uint64_t item;
+    uint32_t id, code;
+    unsigned count, x, y;
+} bag_potion;
+
+void dm_stack_compact_tick(uint8_t *base, uint64_t game, uint64_t player) {
+    // Scan on the server cadence, outside a cursor transaction. A settled bag
+    // causes no writes or client notifications on subsequent ticks.
+    if ((*(uint32_t *)(game + 0x170) & 7) != 0 || dispatching) return;
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint64_t *)(inv + 0x40)) return;
+    uint64_t grids = *(uint64_t *)(inv + 0x20);
+    if (!grids || *(uint64_t *)(inv + 0x28) <= 2) return;
+    uint64_t grid = grids + 0x40;
+    const uint64_t *cells = *(const uint64_t **)(grid + 0x18);
+    unsigned width = *(uint8_t *)(grid + 0x10);
+    unsigned height = *(uint8_t *)(grid + 0x11);
+    bag_potion potions[128];
+    unsigned used = 0;
+    if (!cells || !width || width * height > sizeof potions / sizeof potions[0]) return;
+    for (unsigned cell = 0; cell < width * height; ++cell) {
+        uint64_t item = cells[cell];
+        if (!item || *(uint32_t *)item != 4 || *(uint32_t *)(item + 0xc) != 0) continue;
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        uint64_t pos = *(uint64_t *)(item + 0x38);
+        unsigned x = cell % width, y = cell / width;
+        if (!data || !pos || *(uint64_t *)(data + 0xa0) != inv ||
+            *(uint8_t *)(data + 0x55) != 0 || *(uint32_t *)(pos + 0x10) != x ||
+            *(uint32_t *)(pos + 0x14) != y || !is_potion(base, item)) continue;
+        int count = quantity(base, item);
+        if (count < 1 || count > MAX_STACK) continue;
+        potions[used++] = (bag_potion){
+            item, *(uint32_t *)(item + 8), item_code(base, item), count, x, y
+        };
+    }
+
+    for (unsigned i = 0; i < used; ++i) {
+        bag_potion *target = &potions[i];
+        if (!target->count) continue;
+        unsigned before = target->count;
+        for (unsigned j = i + 1; j < used && target->count < MAX_STACK; ++j) {
+            bag_potion *source = &potions[j];
+            if (source->code != target->code || !source->count) continue;
+            unsigned room = MAX_STACK - target->count;
+            unsigned moved = source->count < room ? source->count : room;
+            source->count -= moved;
+            target->count += moved;
+            if (source->count)
+                set_quantity(base, player, source->item, source->count);
+            else
+                remove_staged(base, game, player, source->item, source->x, source->y);
+        }
+        if (target->count != before) {
+            set_quantity(base, player, target->item, target->count);
+            fprintf(stderr, "potion stack: compact id=%u %u->%u\n",
+                    target->id, before, target->count);
+        }
+    }
+}
+
 static void dispatch_stock(uint8_t *base, uint64_t game, uint64_t player,
                            const uint8_t *packet, uint32_t length) {
     dispatching = 1;
