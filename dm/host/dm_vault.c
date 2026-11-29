@@ -352,6 +352,41 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
         LOG("charm quick transfer refused: id=%u remains on page %u", id, other);
 }
 
+// Native drop handler (main+0x6d5c38) sends the player's drop event to
+// their own connection. Let the original client select the sound and vibration.
+static void charm_drop_feedback(uint8_t *base, uint64_t player) {
+    uint64_t pd = *(uint64_t *)(player + 0x10);
+    uint64_t client = pd ? *(uint64_t *)(pd + 0xf0) : 0;
+    if (!client) return;
+    uint64_t sender = (uint64_t)(uintptr_t)(base + 0x2d7f3d8);
+    void (*send)(uint64_t, uint32_t, void *) =
+        (void *)(uintptr_t)*(uint64_t *)(*(uint64_t *)sender + 0x28);
+    uint32_t connection = *(uint32_t *)client;
+    struct { uint8_t *begin, *end; } range;
+
+    uint32_t tick = *(uint32_t *)(client + 0x6c0);
+    if (*(uint32_t *)(client + 0x6c4) != tick) {
+        uint64_t game = *(uint64_t *)(client + 0x2e0);
+        int processing = game && *(uint32_t *)(game + 0x19050);
+        int defer_tick = *(int32_t *)(client + 0x99c) >= 1 &&
+                         *(uint8_t *)(client + 0x9a4) && !processing;
+        if (!defer_tick) {
+            uint8_t sync[5] = { 0x2d };
+            memcpy(sync + 1, &tick, sizeof tick);
+            *(uint32_t *)(client + 0x6c4) = tick;
+            range.begin = sync;
+            range.end = sync + sizeof sync;
+            send(sender, connection, &range);
+        }
+    }
+
+    uint8_t event[6] = { 0x42, (uint8_t)*(uint32_t *)player };
+    memcpy(event + 2, (const void *)(player + 8), sizeof(uint32_t));
+    range.begin = event;
+    range.end = event + sizeof event;
+    send(sender, connection, &range);
+}
+
 static void charm_drop_page5(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
     uint64_t game = regs[0], player = regs[1];
     uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
@@ -395,6 +430,8 @@ static void charm_drop_page5(uint8_t *base, uint64_t *regs, const uint8_t *packe
      (base + 0x659f90))(game, player, item, room, xy[0], xy[1]);
     ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
     ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
+    if (*(uint32_t *)(item + 0xc) == 3 && (*(uint32_t *)(item + 0x124) & 2))
+        charm_drop_feedback(base, player);
     LOG("charm drop: id=%u from page 5", id);
 }
 
