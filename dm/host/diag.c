@@ -1246,7 +1246,7 @@ static void c2s_obs(const uint64_t *regs) {
     tk_rd(regs[0] + 0x170, &tick, 4);
     if (regs[1] && tk_rd(regs[1] + 8, &uid, 4)) hu = 1;
     uint8_t b[512]; uint32_t n = len < 512 ? len : 512; if (!tk_rd(regs[2], b, n)) n = 0;
-    if (n && n == len && (b[0] == 0x23 || b[0] == 0x26 || b[0] == 0x53)) {
+    if (n && n == len && (b[0] == 0x23 || b[0] == 0x25 || b[0] == 0x26 || b[0] == 0x53)) {
         module_t *main = main_mod();
         if (main && dm_stack_c2s((uint8_t *)main->base, regs, b, n) != DM_STACK_UNHANDLED) {
             ((uint64_t *)(uintptr_t)regs)[3] = 0;

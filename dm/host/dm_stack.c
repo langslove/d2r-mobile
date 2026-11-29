@@ -128,9 +128,10 @@ static void dispatch_stock(uint8_t *base, uint64_t game, uint64_t player,
 dm_stack_result dm_stack_c2s(uint8_t *base, const uint64_t *regs,
                             const uint8_t *packet, uint32_t length) {
     if (!length || !regs[0] || !regs[1]) return DM_STACK_UNHANDLED;
-    int manual = packet[0] == 0x23;
+    int exchange = packet[0] == 0x25;
+    int manual = packet[0] == 0x23 || exchange;
     int belt = packet[0] == 0x53;
-    if (manual ? length != 9 : belt ? length < 5 : packet[0] != 0x26 || length < 36)
+    if (manual ? length != (exchange ? 13u : 9u) : belt ? length < 5 : packet[0] != 0x26 || length < 36)
         return DM_STACK_UNHANDLED;
 
     uint32_t id;
@@ -152,15 +153,26 @@ dm_stack_result dm_stack_c2s(uint8_t *base, const uint64_t *regs,
         if (*(uint64_t *)(inv + 0x40) != item || *(uint32_t *)(item + 0xc) != 4)
             return DM_STACK_REJECTED;
         uint32_t slot;
-        memcpy(&slot, packet + 5, sizeof slot);
+        memcpy(&slot, packet + (exchange ? 9 : 5), sizeof slot);
         uint64_t grids = *(uint64_t *)(inv + 0x20);
         if (!grids || *(uint64_t *)(inv + 0x28) < 2 || slot >= 16)
             return DM_STACK_REJECTED;
         uint64_t cells = *(uint64_t *)(grids + 0x20 + 0x18);
         unsigned capacity = *(uint8_t *)(grids + 0x20 + 0x10) *
                             *(uint8_t *)(grids + 0x20 + 0x11);
-        if (!cells || slot >= capacity || ((const uint64_t *)cells)[slot])
+        if (!cells || slot >= capacity) return DM_STACK_REJECTED;
+        uint64_t occupant = ((const uint64_t *)cells)[slot];
+        if (exchange) {
+            // Stock 0x25 identifies both items and the occupied belt slot.
+            uint32_t target_id;
+            memcpy(&target_id, packet + 5, sizeof target_id);
+            if (!occupant || *(uint32_t *)(occupant + 8) != target_id ||
+                *(uint32_t *)(occupant + 0xc) != 2 ||
+                !is_potion(base, occupant) || quantity(base, occupant) != 1)
+                return DM_STACK_REJECTED;
+        } else if (occupant) {
             return DM_STACK_REJECTED;
+        }
     } else if (*(uint32_t *)(item + 0xc) != 0 || *(uint8_t *)(data + 0x55) != 0) {
         return DM_STACK_REJECTED;
     }
