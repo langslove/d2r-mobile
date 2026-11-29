@@ -425,9 +425,110 @@ static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
 
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
  * for the original 0x19 handler, as the reference host does. */
+/* Native 0x4e already contains the sorted coordinates. Its move transaction
+ * only supports stock pages. For page 5 update grid 7 in place so inventory
+ * links and the active charm stats stay attached throughout the move. */
+static void charm_sort_page5(uint8_t *base, uint64_t game, uint64_t player,
+                             const uint8_t *packet, uint32_t length) {
+    enum { width = 12, height = 7, capacity = width * height };
+    struct {
+        uint64_t item, pos;
+        unsigned old_x, old_y, x, y;
+    } moves[capacity];
+    uint64_t before[capacity] = {0}, after[capacity] = {0};
+    unsigned count = packet[6] + 1u;
+    uint32_t owner;
+    memcpy(&owner, packet + 2, sizeof owner);
+    if (!game || !player || count > capacity || length != 7 + 5 * count ||
+        owner != *(uint32_t *)(player + 8)) return;
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint32_t *)inv != 0x01020304 || *(uint64_t *)(inv + 0x40) ||
+        *(uint64_t *)(inv + 0x28) <= 7) return;
+    uint64_t grids = *(uint64_t *)(inv + 0x20);
+    if (!grids) return;
+    uint64_t grid = grids + 7 * 0x20;
+    if (*(uint8_t *)(grid + 0x10) != width || *(uint8_t *)(grid + 0x11) != height) return;
+    uint64_t *cells = *(uint64_t **)(grid + 0x18);
+    if (!cells) return;
+
+    unsigned seen = 0;
+    for (uint64_t item = *(uint64_t *)(inv + 0x10); item;) {
+        if (*(uint32_t *)item != 4) return;
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        if (!data) return;
+        uint64_t next = *(uint64_t *)(data + 0xb0);
+        if (*(uint8_t *)(data + 0x55) == 5) {
+            if (seen++ >= count || *(uint32_t *)(item + 0xc) ||
+                *(uint8_t *)(data + 0xb8) != 8 || *(uint64_t *)(data + 0xa0) != inv ||
+                !charm_item(base, item)) return;
+            uint32_t id = *(uint32_t *)(item + 8);
+            unsigned index = 0;
+            for (; index < count; ++index) {
+                uint32_t requested;
+                memcpy(&requested, packet + 8 + 5 * index, sizeof requested);
+                if (requested == id) break;
+            }
+            if (index == count) return;
+            uint64_t pos = *(uint64_t *)(item + 0x38);
+            unsigned version = *(uint8_t *)(item + 0x1bd);
+            unsigned type = *(uint32_t *)(item + 4);
+            uint64_t tables = version >= 1 && version <= 3 ?
+                *(uint64_t *)(base + 0x2d64a18 + version * 16) : 0;
+            if (!pos || !tables || type >= *(uint32_t *)(tables + 0x15c8)) return;
+            uint64_t rows = *(uint64_t *)(tables + 0x15c0);
+            if (!rows) return;
+            const uint8_t *size = (const uint8_t *)(rows + 0x1c0ull * type + 0x11e);
+            unsigned old_x = *(uint32_t *)(pos + 0x10), old_y = *(uint32_t *)(pos + 0x14);
+            unsigned x = packet[7 + 5 * index] & 15, y = packet[7 + 5 * index] >> 4;
+            if (size[0] != 1 || !size[1] || size[1] > 3 ||
+                old_x >= width || old_y >= height || x >= width ||
+                old_y + size[1] > height || y + size[1] > height) return;
+            for (unsigned row = 0; row < size[1]; ++row) {
+                unsigned src = (old_y + row) * width + old_x;
+                unsigned dst = (y + row) * width + x;
+                if (before[src] || after[dst]) return;
+                before[src] = after[dst] = item;
+            }
+            moves[seen - 1].item = item;
+            moves[seen - 1].pos = pos;
+            moves[seen - 1].old_x = old_x;
+            moves[seen - 1].old_y = old_y;
+            moves[seen - 1].x = x;
+            moves[seen - 1].y = y;
+        }
+        item = next;
+    }
+    if (seen != count || memcmp(cells, before, sizeof before) ||
+        !memcmp(before, after, sizeof before)) return;
+
+    memcpy(cells, after, sizeof after);
+    for (unsigned i = 0; i < count; ++i) {
+        *(uint32_t *)(moves[i].pos + 0x10) = moves[i].x;
+        *(uint32_t *)(moves[i].pos + 0x14) = moves[i].y;
+    }
+
+    /* Match native sort's remove-all-before-add ordering on the client. */
+    void (*notify)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t) =
+        (void *)(base + 0x642f70);
+    for (unsigned i = 0; i < count; ++i)
+        if (moves[i].old_x != moves[i].x || moves[i].old_y != moves[i].y)
+            notify(game, player, moves[i].item, 0x20, 4, 0, 5, 0,
+                   moves[i].old_x | (uint64_t)moves[i].old_y << 16);
+    for (unsigned i = 0; i < count; ++i)
+        if (moves[i].old_x != moves[i].x || moves[i].old_y != moves[i].y)
+            notify(game, player, moves[i].item, 0, 2, 0, 5, 0,
+                   moves[i].x | (uint64_t)moves[i].y << 16);
+    ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+}
+
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled() || !base) return;
+    if (length >= 7 && packet[0] == 0x4e && packet[1] == 5) {
+        charm_consume_packet(regs);
+        charm_sort_page5(base, regs[0], regs[1], packet, length);
+        return;
+    }
     if (length == 5 && packet[0] == 0x17) {
         charm_drop_page5(base, regs, packet);
         return;
