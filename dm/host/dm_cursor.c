@@ -2474,10 +2474,10 @@ void dm_charm_reject_notice_pump(void) {
 static void ui_charm_tabs_pump(uint64_t root) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled()) return;
-    static uint32_t last_stash_charm;
+    static uint32_t last_hover_charm;
     uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
     if (!panel || !*(uint8_t *)(panel + 0x50)) {
-        last_stash_charm = 0;
+        last_hover_charm = 0;
         atomic_store(&g_charm_tab_request, 0);
         atomic_store(&g_charm_pad_active, 0);
         return;
@@ -2498,17 +2498,20 @@ static void ui_charm_tabs_pump(uint64_t root) {
     uint64_t stash = ui_panel(root, "BankExpansionLayout");
     uint64_t cube = ui_panel(root, "HoradricCubeLayout");
     int stash_open = stash && *(uint8_t *)(stash + 0x50);
-    int paired = stash_open || (cube && *(uint8_t *)(cube + 0x50));
+    int cube_open = cube && *(uint8_t *)(cube + 0x50);
+    int paired = stash_open || cube_open;
     dm_cursor_item_info hovered;
-    uint32_t stash_charm = 0;
-    if (stash_open && info.valid && !info.holding && dm_cursor_item(&hovered) &&
-        hovered.container == DM_ITEM_AT_STASH && !memcmp(hovered.code, "cm", 2))
-        stash_charm = hovered.id;
-    if (!request && stash_charm && stash_charm != last_stash_charm && *page == 0) {
+    uint32_t hover_charm = 0;
+    if (paired && info.valid && !info.holding && dm_cursor_item(&hovered) &&
+        ((stash_open && hovered.container == DM_ITEM_AT_STASH) ||
+         (cube_open && hovered.container == DM_ITEM_AT_CUBE)) &&
+        !memcmp(hovered.code, "cm", 2))
+        hover_charm = hovered.id;
+    if (!request && hover_charm && hover_charm != last_hover_charm && *page == 0) {
         request = 2;
-        LOG("charm tabs: stash hover id=%u", stash_charm);
+        LOG("charm tabs: %s hover id=%u", hovered.container == DM_ITEM_AT_CUBE ? "cube" : "stash", hover_charm);
     }
-    last_stash_charm = stash_charm;
+    last_hover_charm = hover_charm;
     atomic_store(&g_charm_pad_active, info.valid && !paired);
     if (request && info.valid && (*page == 0 || *page == 5)) {
         *page = request == 2 ? 5 : 0;
