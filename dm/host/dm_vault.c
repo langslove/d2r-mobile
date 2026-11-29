@@ -434,95 +434,77 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
     ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
 }
 
-typedef struct {
-    uint64_t item, data, game;
-    int32_t x, y;
-    unsigned attempts;
-} charm_load_record;
-static pthread_mutex_t charm_load_lock = PTHREAD_MUTEX_INITIALIZER;
-static charm_load_record charm_loaded[84];
-static unsigned charm_loaded_count;
-
-void dm_charm_load_obs(const uint64_t *regs) {
-    uint64_t item = regs[0];
-    if (!item || *(uint32_t *)item != 4) return;
-    uint64_t data = *(uint64_t *)(item + 0x10), pos = *(uint64_t *)(item + 0x38);
-    if (!data || !pos || *(uint8_t *)(data + 0x55) != 5) return;
-    int32_t x = *(int32_t *)(pos + 0x10), y = *(int32_t *)(pos + 0x14);
-    if (x < 0 || x >= 12 || y < 0 || y >= 7) return;
-    pthread_mutex_lock(&charm_load_lock);
-    if (charm_loaded_count == 84) charm_loaded_count = 0;
-    charm_loaded[charm_loaded_count++] = (charm_load_record){item, data, regs[24], x, y, 0};
-    pthread_mutex_unlock(&charm_load_lock);
-    LOG("charm load: decoded id=%u original=(%d,%d)", *(uint32_t *)(item + 8), x, y);
-}
-
 static void charm_restore_loaded(uint8_t *base, uint64_t game, uint64_t player) {
+    const char *wd = dm_save_workdir();
+    const char *name = *(const char **)(player + 0x10);
     uint64_t inv = *(uint64_t *)(player + 0x90);
     unsigned cls = *(uint32_t *)(player + 4);
-    if (!inv || *(uint32_t *)inv != 0x01020304 || cls > 7) return;
-    int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
-    if (region < 0 || region >= 30) return;
-    charm_load_record batch[84];
-    unsigned count = 0, remaining = 0;
-    pthread_mutex_lock(&charm_load_lock);
-    for (unsigned i = 0; i < charm_loaded_count; ++i) {
-        charm_load_record rec = charm_loaded[i];
-        if (rec.game == game) batch[count++] = rec;
-        else charm_loaded[remaining++] = rec;
-    }
-    charm_loaded_count = remaining;
-    pthread_mutex_unlock(&charm_load_lock);
-    if (!count) return;
-    if (!batch[0].attempts) LOG("charm load: server received %u native record(s)", count);
-    for (uint64_t item = *(uint64_t *)(inv + 0x10), visited = 0; item && visited++ < 2048;) {
+    if (!wd || !name || !*name || strchr(name, '/') || !inv ||
+        *(uint32_t *)inv != 0x01020304 || cls > 7) return;
+    for (uint64_t item = *(uint64_t *)(inv + 0x10), n = 0; item && n++ < 2048;) {
         uint64_t data = *(uint64_t *)(item + 0x10);
-        if (!data) break;
-        uint64_t next = *(uint64_t *)(data + 0xb0);
-        for (unsigned i = 0; i < count; ++i) {
-            charm_load_record rec = batch[i];
-            if (rec.item != item || rec.data != data) continue;
-            batch[i].item = 0;
-            int is_charm = charm_item(base, item);
-            unsigned page = *(uint8_t *)(data + 0x55);
-            uint64_t previous_owner = *(uint64_t *)(data + 0xa0);
-            LOG("charm load: matched id=%u page=%u charm=%d owner=%#llx inventory=%#llx",
-                *(uint32_t *)(item + 8), page, is_charm,
-                (unsigned long long)previous_owner, (unsigned long long)inv);
-            // Identity and membership were established by walking this player's
-            // live inventory. The fallback slot can report a different owner.
-            if (!is_charm || page != 255) break;
-            int ok = ((int (*)(uint64_t, uint64_t, int, int, int, int))
-                      (base + 0x560740))(inv, item, rec.x, rec.y, 7, region);
-            if (!ok) {
-                LOG("charm load: native placement refused (%d,%d)", rec.x, rec.y);
-                break;
-            }
-            *(uint8_t *)(data + 0x55) = 5;
-            *(uint32_t *)(item + 0xc) = 0;
-            ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t))
-             (base + 0x642f70))(game, player, item, 1, 2, 0, 5, 0,
-                                (uint64_t)rec.x | (uint64_t)rec.y << 16);
-            ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
-            ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
-            LOG("charm load: restored same object id=%u page=5 (%d,%d)",
-                *(uint32_t *)(item + 8), rec.x, rec.y);
+        if (!data || *(uint8_t *)(data + 0x55) == 5) return;
+        item = *(uint64_t *)(data + 0xb0);
+    }
+
+    char path[1400];
+    snprintf(path, sizeof path, "%s/%s/%s.swcharm", wd, name, name);
+    FILE *file = fopen(path, "rb");
+    if (!file) return;
+    uint8_t bytes[10 + 84 * (4 + 1024)];
+    size_t len = fread(bytes, 1, sizeof bytes, file);
+    int complete = !ferror(file) && fgetc(file) == EOF;
+    fclose(file);
+    if (!complete || len < 10 || memcmp(bytes, "SWCH", 4) || bytes[4] != 1) return;
+    unsigned count = bytes[8] | (unsigned)bytes[9] << 8;
+    if (!count || count > 84) return;
+    size_t offsets[84], at = 10;
+    uint8_t cells[84] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        if (len - at < 4) return;
+        unsigned x = bytes[at], y = bytes[at + 1];
+        unsigned size = bytes[at + 2] | (unsigned)bytes[at + 3] << 8;
+        if (x >= 12 || y >= 7 || size < 7 || size > 1024 ||
+            size > len - at - 4 || cells[y * 12 + x]++) return;
+        unsigned position = bytes[at + 9] | (unsigned)bytes[at + 10] << 8;
+        if (((position >> 10) & 7) != 6 || ((position >> 2) & 15) != x ||
+            ((position >> 6) & 15) != y) return;
+        offsets[i] = at;
+        at += 4 + size;
+    }
+    if (at != len) return;
+    int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
+    uint64_t pos = *(uint64_t *)(player + 0x38);
+    uint64_t room = pos ? *(uint64_t *)(pos + 0x20) : 0;
+    if (region < 0 || region >= 30 || !room) return;
+    unsigned restored = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *rec = bytes + offsets[i];
+        int x = rec[0], y = rec[1], size = rec[2] | (int)rec[3] << 8, used = 0;
+        uint64_t dm_item_make_n(uint8_t *, uint64_t, uint64_t, const uint8_t *, int, int *, int *);
+        uint64_t item = dm_item_make_n(base, game, room, rec + 4, size, NULL, &used);
+        if (!item) break;
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        if (used != size || !data || !charm_item(base, item) ||
+            !((int (*)(uint64_t, uint64_t, int, int, int, int))(base + 0x560740))(
+                inv, item, x, y, 7, region)) {
+            ((void (*)(uint64_t, uint64_t))(base + 0x658be0))(game, item);
             break;
         }
-        item = next;
+        *(uint8_t *)(data + 0x55) = 5;
+        *(uint32_t *)(item + 0xc) = 0;
+        ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t))
+         (base + 0x642f70))(game, player, item, 1, 2, 0, 5, 0,
+                            (uint64_t)x | (uint64_t)y << 16);
+        ++restored;
+        LOG("charm restore: id=%u page=5 grid=7 region=%d (%d,%d)",
+            *(uint32_t *)(item + 8), region, x, y);
     }
-    // The constructor can run before the player inventory is linked.
-    // Retry the identity lookup across initial ticks without dereferencing stale objects.
-    pthread_mutex_lock(&charm_load_lock);
-    for (unsigned i = 0; i < count; ++i) {
-        if (!batch[i].item) continue;
-        if (++batch[i].attempts == 50) {
-            LOG("charm load: original object never linked to player inventory");
-            continue;
-        }
-        if (charm_loaded_count < 84) charm_loaded[charm_loaded_count++] = batch[i];
+    if (restored) {
+        ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+        ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
     }
-    pthread_mutex_unlock(&charm_load_lock);
+    LOG("charm restore: %u/%u records", restored, count);
 }
 
 /* Route ordinary-inventory charms to page 5 in the save-blocked diagnostic. */
@@ -636,7 +618,7 @@ void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍�
     if (dm_fs_charm_diagnostic_enabled()) charm_count_cells(b, player);
     static uint64_t lastp;
     if (!player) { lastp = 0; g_loaded = 0; return; }
-    if (dm_fs_charm_diagnostic_enabled()) charm_restore_loaded(b, G, player);
+    if (player != lastp && dm_fs_charm_diagnostic_enabled()) charm_restore_loaded(b, G, player);
     charm_transfer_probe(b, G, player);
     { static int done; const char *e = getenv("DM_TEST_ITEM_DUMP"); if (e && !done && *(uint32_t *)(G + 0x170) >= (uint32_t)atoi(e)) { done = 1; item_dump(b, player); } }
     if (player != lastp) { lastp = player; pthread_mutex_lock(&g_vmu); const char *nm = vault_name(b); g_loaded = nm != NULL; if (nm) { strlcpy(g_vname, nm, sizeof g_vname); vault_load(nm); } else vault_clear(); pthread_mutex_unlock(&g_vmu); atomic_fetch_add(&g_vgen, 1); }   // 进局（换了玩家单位）读一次 | Read once on entering a run (the player unit changed)
