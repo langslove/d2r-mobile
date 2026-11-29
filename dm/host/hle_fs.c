@@ -424,6 +424,11 @@ static void settings_lang_apply(const char *save_dir) {
 }
 // 事务式存档当前的工作目录（游戏读写的那份；宿主自己的旁路文件写在这里才会随 Commit 进已提交版）。没挂载存档时返回 NULL
 // The current working directory of the transactional save (the copy the game reads and writes; the host's own side files must be written here to enter the committed version with Commit). Returns NULL when no save is mounted
+const char *dm_save_committed_dir(void) {
+    for (int i = 0; i < g_nmnt; ++i)
+        if (g_mnt[i].commit[0]) return g_mnt[i].commit;
+    return NULL;
+}
 const char *dm_save_workdir(void) { for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].commit[0]) return g_mnt[i].dir; return NULL; }
 // 事务式存档的已提交目录（盘上那份，上次 Commit 的版本）。没挂载存档时返回 NULL
 // The committed directory of the transactional save (the copy on disk, the version from the last Commit). Returns NULL when no save is mounted
@@ -453,11 +458,21 @@ uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
 static int g_charm_snapshot_no_commit;
 void dm_fs_charm_diagnostic(void) { g_charm_snapshot_no_commit = 1; }
 int dm_fs_charm_diagnostic_enabled(void) { return g_charm_snapshot_no_commit; }
+int dm_fs_charm_commit_enabled(void) {
+#ifdef __ANDROID__
+    const char *flag = getenv("DM_CHARM_CONTROLLED_COMMIT");
+    const char *dir = dm_save_committed_dir();
+    return g_charm_snapshot_no_commit && flag && !strcmp(flag, "1") && dir &&
+           strstr(dir, "/com.xiaoboluo.d2r.charmdiagnostic/files/save") != NULL;
+#else
+    return 0;
+#endif
+}
 HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整树 clone 后与已提交目录原子互换（renamex_np RENAME_SWAP）", Result, h_fs_Commit, const char *name) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
     if (i == g_nmnt || !g_mnt[i].commit[0]) { pthread_mutex_unlock(&g_lock); return RES_OK; }   // 非事务挂载：无可提交 | non-transactional mount: nothing to commit
-    if (g_charm_snapshot_no_commit) {
+    if (g_charm_snapshot_no_commit && !dm_fs_charm_commit_enabled()) {
         pthread_mutex_unlock(&g_lock);
         LOG("charm page 5 diagnostic: save commit refused");
         return RES_FAIL;
@@ -642,6 +657,21 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (r < 0) { if (errno == EINTR) continue; if (g_fsave[(int)h & 0xffff]) save_poison(errno); return err_res("pwrite", "fd"); }
         if (r == 0) { errno = ENOSPC; if (g_fsave[(int)h & 0xffff]) save_poison(ENOSPC); return err_res("pwrite（写入 0 字节）", "fd"); }   // 原先在此死循环 | This used to loop forever here
         put += r;
+    }
+    if (g_fd2s[(int)h & 0xffff] && g_fsave[(int)h & 0xffff] &&
+        dm_fs_charm_commit_enabled()) {
+        char fdpath[64], primary[1400];
+        snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", (int)h);
+        ssize_t n = readlink(fdpath, primary, sizeof primary - 1);
+        int dm_charm_save_stage(const char *, const void *, size_t);
+        if (n > 0) primary[n] = 0;
+        uint32_t file_size = 0;
+        if (sz >= 12) memcpy(&file_size, (const uint8_t *)buf + 8, 4);
+        if (n <= 0 || off || file_size != sz || !dm_charm_save_stage(primary, buf, sz)) {
+            LOG("charm save: no matching native snapshot; transaction refused");
+            save_poison(EIO);
+            return RES_FAIL;
+        }
     }
     return RES_OK;
 }

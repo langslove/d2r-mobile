@@ -2046,6 +2046,14 @@ void ticks_install(void) {
     // Without test variables a slim version is hooked (doing only these two things); with them, it is replaced by the full version below
     if (gate_obs_present(OBS_C2S)) gate_obs_set(OBS_C2S, c2s_obs);   // 首领连战要看「点了哪个单位」的命令包；DM_C2S_LOG 记包也走这个回调 | Consecutive boss fights need to see the command packet for "which unit was clicked"; DM_C2S_LOG packet logging also goes through this callback
     else LOG("【红】产物没有命令分派观测门 OBS_C2S：首领连战的门点了不换关");
+    if (gate_obs_present(OBS_CHARM_SAVE_BEGIN)) {
+        void dm_charm_save_begin(const uint64_t *);
+        void dm_charm_save_item(const uint64_t *);
+        void dm_charm_save_end(const uint64_t *);
+        gate_obs_set(OBS_CHARM_SAVE_BEGIN, dm_charm_save_begin);
+        gate_obs_set(OBS_CHARM_SAVE_ITEM, dm_charm_save_item);
+        gate_obs_set(OBS_CHARM_SAVE_END, dm_charm_save_end);
+    }
     if (gate_obs_present(OBS_TICK)) gate_obs_set(OBS_TICK, tick_gate_product);
     else LOG("【红】产物没有拍入口观测门 OBS_TICK：底栏数字 / 难度条 / 动态 3D 比例（dm_ingame_now）都不工作");
     { module_t *tm = main_mod(); void dm_textbox_install(uint8_t *); if (tm) dm_textbox_install((uint8_t *)tm->base); }   // 普通文字框里的注释颜色码（dm_textbox.c，观测门 14） | Annotation color codes in ordinary text boxes (dm_textbox.c, observation gate 14)
