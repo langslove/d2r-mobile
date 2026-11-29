@@ -1,0 +1,16 @@
+#ifndef DM_STACK_H
+#define DM_STACK_H
+
+#include <stdint.h>
+
+typedef enum {
+    DM_STACK_UNHANDLED,
+    DM_STACK_HANDLED,
+    DM_STACK_REJECTED
+} dm_stack_result;
+
+int dm_stack_dispatching(void);
+dm_stack_result dm_stack_c2s(uint8_t *base, const uint64_t *regs,
+                            const uint8_t *packet, uint32_t length);
+
+#endif

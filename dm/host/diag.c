@@ -1,5 +1,6 @@
 // 诊断：探针 DM_PROBE、UI 消息总线 DM_UIMSG、主线程采样 DM_SAMPLE。从 crash.c 拆出（crash.c 只管信号处理）。
 // Diagnostics: probes DM_PROBE, UI message bus DM_UIMSG, main-thread sampling DM_SAMPLE. Split out of crash.c (crash.c only handles signals).
+#include "dm_stack.h"
 #include "dm_prof.h"
 #include "dm.h"
 #include "dm_uctx.h"
@@ -1239,10 +1240,18 @@ static void cam_threats_tick(uint64_t G, uint64_t pl) {
     dm_cam_set_threats(xy, tier, n);
 }
 static void c2s_obs(const uint64_t *regs) {
+    if (dm_stack_dispatching()) return;
     uint32_t tick = 0, uid = 0, len = (uint32_t)regs[3]; int hu = 0;
     tk_rd(regs[0] + 0x170, &tick, 4);
     if (regs[1] && tk_rd(regs[1] + 8, &uid, 4)) hu = 1;
     uint8_t b[512]; uint32_t n = len < 512 ? len : 512; if (!tk_rd(regs[2], b, n)) n = 0;
+    if (n && n == len && (b[0] == 0x26 || b[0] == 0x53)) {
+        module_t *main = main_mod();
+        if (main && dm_stack_c2s((uint8_t *)main->base, regs, b, n) != DM_STACK_UNHANDLED) {
+            ((uint64_t *)(uintptr_t)regs)[3] = 0;
+            return;
+        }
+    }
     if ((len == n && n >= 7 && b[0] == 0x4e && b[1] == 5) ||
         (n == 5 && b[0] == 0x17) ||
         (n == 17 && (b[0] == 0x16 || b[0] == 0x18 || b[0] == 0x19)) ||
