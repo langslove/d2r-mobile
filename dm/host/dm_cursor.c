@@ -2431,11 +2431,12 @@ static void ui_pages_pump(module_t *m, uint64_t root) {   // 个人页上把自�
 // Rect +0x70 x, +0x78 width; after changing, call vtable +0x10 to re-layout (same as the safe-area portrait move). A value that is not what we last wrote = the panel was rebuilt or the game re-laid it out, so the current value is taken as the original
 // One controlled page-0 -> page-5 -> page-0 probe. Only the view selector
 // changes. The guest retains all item ownership and replication.
-static void ui_charm_reject_notice(uint64_t root) {
+void dm_charm_reject_notice_pump(void) {
     int dm_charm_take_reject_notice(void);
-    int notice = dm_charm_take_reject_notice();
     module_t *main = main_module();
-    if (!notice || !main || !ui_panel(root, "NotificationPanel")) return;
+    if (!main) return;
+    int notice = dm_charm_take_reject_notice();
+    if (!notice) return;
 
     // Plus dispatches NotificationMessage/SystemNotification on the client UI
     // thread with a UTF-8 C string and a four-word notification descriptor.
@@ -2444,14 +2445,13 @@ static void ui_charm_reject_notice(uint64_t root) {
     const char *text = (dm_lang_zh() ? zh : en)[notice - 1];
     uint64_t message[4] = { UINT64_C(0xd106c9eabf113da5), UINT64_C(0x8fa6af1ab5b75b23), 0, 1 };
     ((void (*)(const char *, void *))(main->base + 0x3d8b74))(text, message);
-    LOG("charm notice: %d", notice);
+    LOG("charm notice: native SystemNotification dispatched, reason=%d", notice);
 }
 
 static void ui_charm_tabs_pump(uint64_t root) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled()) return;
     static uint32_t last_stash_charm;
-    ui_charm_reject_notice(root);
     uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
     if (!panel || !*(uint8_t *)(panel + 0x50)) {
         last_stash_charm = 0;
