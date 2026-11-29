@@ -786,6 +786,9 @@ elif RULE_RUN:
     stat('private_gates_reserved')
 
 obs = list(OBS.get(BUILD_ID, []))
+if NAME == 'main' and os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1':
+    obs.append((0x6f5944, 23, "b9406fe8", "diagnostic: register native page-5 load object"))
+
 if RULE_RUN and PRIVATE_GATES:
     obs.append((0x43ecc8, 6, "b8686953", "private touch-run-v4 PRE-ldr; full800 host ABI"))
     obs.append((0x1237c60, 8, "d10143ff", "ui world anchor: camera world->screen entry (camera, point, out); host swaps x0 to a copy whose projection is shifted by the UI rect y (iPad UI kept 16:9 inside a taller screen), game camera untouched"))
@@ -810,7 +813,7 @@ for off, oid, ow, why in obs:
     assert f'{w:08x}' == ow, f'观测门原指令不符 {off:#x}：{w:08x}'
     # 只许函数入口：dm_gate 只回写 x0–x8 / x30，宿主 C 代码可能改 x9–x17；入口处这些按 AAPCS64 不承载值（参数只在 x0–x7 / x8）
     # Function entries only: dm_gate writes back only x0–x8 / x30, and host C code may modify x9–x17; at entry these carry no values under AAPCS64 (arguments are only in x0–x7 / x8)
-    assert off in set(starts) or (oid == 6 and off == 0x43ecc8), f'private obs point not approved {off:#x}'
+    assert off in set(starts) or (oid, off) in ((6, 0x43ecc8), (23, 0x6f5944)), f'private obs point not approved {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'观测门与改写点冲突 {off:#x}'
     put_branch(off, site_obs(off, oid, w)); stat('obs')
 
@@ -1031,6 +1034,11 @@ if os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1' and NAME == 'main':
     charm_branch(0x649040, 'charm page 5: preserve snapshot null-item fallback')
     emit(expected[0x649040])
     emit(B(here(), 0x649044))
+    if os.environ.get('DM_EXPERIMENT_CHARM_SNAPSHOT_STOCK') == '1':
+        # Keep trampoline addresses identical across the snapshot A/B images.
+        for off in (0x64903c, 0x649040):
+            struct.pack_into('<I', IMG, off, expected[off])
+        cuts[:] = [entry for entry in cuts if entry[0] not in (0x64903c, 0x649040)]
     for off in charm_sites:
         charm_branch(off, 'charm page 5: read page 5 as page 0 for charm eligibility')
         emit(expected[off])

@@ -152,15 +152,15 @@ static void host_preload(int argc, char **argv) {
     if (i < argc && !strcmp(argv[i], "--")) for (i++; i < argc && g_argc < 63; i++) g_argv[g_argc++] = argv[i];
     if (!n) { names[n++] = "main"; names[n++] = "sdk"; }
     load_modules(argv[1], names, n);
-    // Page-5-filtered snapshots have no transactional sidecar in this build.
-    const size_t snapshot_site = 0x64903c;
+    // Both snapshot variants retain the charm eligibility branch and save guard.
+    const size_t snapshot_site = 0x46ad48;
     for (int i = 0; i < g_nmod; i++) {
         const module_t *module = &g_mod[i];
         if (strcmp(module->name, "main") || module->text_end < snapshot_site + sizeof(uint32_t))
             continue;
         uint32_t instruction;
         memcpy(&instruction, module->base + snapshot_site, sizeof instruction);
-        if (instruction != 0x14000002) {
+        if ((instruction & 0xfc000000u) == 0x14000000u) {
             void dm_fs_charm_diagnostic(void);
             dm_fs_charm_diagnostic();
         }
