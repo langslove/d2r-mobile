@@ -226,8 +226,7 @@ static int pages_save(const char *wd) {   // 写进工作目录（临时文件�
 }
 static void pages_flip(uint8_t *b, uint64_t G, uint64_t player, int dir) {
     int dm_fs_charm_diagnostic_enabled(void);
-    int dm_fs_charm_commit_enabled(void);
-    int volatile_only = dm_fs_charm_diagnostic_enabled() && !dm_fs_charm_commit_enabled();
+    int volatile_only = dm_fs_charm_diagnostic_enabled();
     if (g_ppend) { LOG("个人仓库：上一次翻页还没落盘，这次不翻"); return; }
     int tgt = g_pcur + dir; if (tgt < 0 || tgt >= PGN) return;   // 不回绕（同原版共享页） | No wrap-around (same as the original game's shared pages)
     uint64_t t0 = pf_now(); pend_clear();

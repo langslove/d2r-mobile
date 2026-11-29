@@ -36,7 +36,6 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -435,147 +434,8 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
     ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
 }
 
-/* Exact byte verification against the committed primary save prevents
- * an older sidecar from resurrecting a removed charm. */
-static int charm_primary_matches(const char *dir, const char *name,
-                                 const uint8_t *bytes, unsigned count) {
-    char path[1400];
-    int n = snprintf(path, sizeof path, "%s/%s/%s.d2s", dir, name, name);
-    if (n < 0 || (size_t)n >= sizeof path) return 0;
-    FILE *file = fopen(path, "rb");
-    if (!file) return 0;
-    const size_t limit = 1 << 20;
-    uint8_t *primary = malloc(limit);
-    if (!primary) { fclose(file); return 0; }
-    size_t len = fread(primary, 1, limit, file);
-    int valid = !ferror(file) && feof(file) && len >= 16;
-    fclose(file);
-    if (valid) {
-        uint32_t declared;
-        memcpy(&declared, primary + 8, sizeof declared);
-        valid = declared == len;
-    }
-    size_t cursor = 10;
-    size_t matched_start[84], matched_end[84];
-    for (unsigned i = 0; valid && i < count; ++i) {
-        size_t size = bytes[cursor + 2] | (size_t)bytes[cursor + 3] << 8;
-        const uint8_t *payload = bytes + cursor + 4;
-        size_t search = 0;
-        valid = 0;
-        while (search < len) {
-            const uint8_t *match = memmem(primary + search, len - search, payload, size);
-            if (!match) break;
-            size_t start = (size_t)(match - primary), end = start + size;
-            int overlaps = 0;
-            for (unsigned j = 0; j < i; ++j)
-                overlaps |= start < matched_end[j] && matched_start[j] < end;
-            if (!overlaps) {
-                matched_start[i] = start;
-                matched_end[i] = end;
-                valid = 1;
-                break;
-            }
-            search = start + 1;
-        }
-        cursor += 4 + size;
-    }
-    free(primary);
-    return valid;
-}
-
-typedef struct {
-    uintptr_t begin;
-    size_t span, length;
-    unsigned count;
-    size_t offsets[84];
-    int active, invalid, ready;
-    uint8_t bytes[10 + 84 * (4 + 1024)];
-} charm_save_capture;
-static _Thread_local charm_save_capture charm_save;
-
-void dm_charm_save_begin(const uint64_t *r) {
-    memset(&charm_save, 0, sizeof charm_save);
-    if (r[4] < 2 || !r[3]) return;
-    charm_save.begin = r[3];
-    charm_save.active = 1;
-    charm_save.length = 10;
-    memcpy(charm_save.bytes, "SWCH\1", 5);
-}
-
-void dm_charm_save_item(const uint64_t *r) {
-    if (!charm_save.active || charm_save.invalid || !r[25] || !r[29]) return;
-    uint64_t item = r[25];
-    if (*(uint32_t *)item != 4) return;
-    uint64_t data = *(uint64_t *)(item + 0x10);
-    if (!data || *(uint8_t *)(data + 0x55) != 5) return;
-    const uint64_t *writer = (const uint64_t *)(r[29] - 0x80);
-    size_t length = writer[2] + (writer[3] != 0);
-    const uint8_t *payload = (const uint8_t *)writer[0];
-    if (*(const uint32_t *)(writer + 4) || !payload || length < 7 ||
-        length > 1024 || charm_save.count == 84) {
-        charm_save.invalid = 1;
-        return;
-    }
-    unsigned position = payload[5] | (unsigned)payload[6] << 8;
-    unsigned x = (position >> 2) & 15, y = (position >> 6) & 15;
-    if (((position >> 10) & 7) != 6 || x >= 12 || y >= 7) {
-        charm_save.invalid = 1;
-        return;
-    }
-    uintptr_t address = (uintptr_t)payload;
-    if (address < charm_save.begin) { charm_save.invalid = 1; return; }
-    charm_save.offsets[charm_save.count] = address - charm_save.begin;
-    uint8_t *out = charm_save.bytes + charm_save.length;
-    out[0] = x; out[1] = y; out[2] = length; out[3] = length >> 8;
-    memcpy(out + 4, payload, length);
-    charm_save.length += 4 + length;
-    ++charm_save.count;
-}
-
-void dm_charm_save_end(const uint64_t *r) {
-    charm_save.active = 0;
-    if (charm_save.invalid || !charm_save.begin || (int32_t)r[23] < 4) return;
-    charm_save.span = (uint32_t)r[23];
-    charm_save.bytes[8] = charm_save.count;
-    charm_save.ready = 1;
-}
-
-/* The item list must lie inside the actual .d2s write buffer. Do not
- * carry records from a sizing pass or a prior character write forward. */
-int dm_charm_save_stage(const char *primary, const void *buf, size_t length) {
-    uintptr_t start = (uintptr_t)buf;
-    if (!charm_save.ready || charm_save.begin < start ||
-        charm_save.begin - start >= length ||
-        charm_save.span > length - (charm_save.begin - start)) return 0;
-    charm_save.ready = 0;
-    size_t cursor = 10;
-    for (unsigned i = 0; i < charm_save.count; ++i) {
-        size_t offset = charm_save.offsets[i];
-        size_t size = charm_save.bytes[cursor + 2] |
-                      (size_t)charm_save.bytes[cursor + 3] << 8;
-        if (offset > charm_save.span || size > charm_save.span - offset ||
-            memcmp((const void *)(charm_save.begin + offset),
-                   charm_save.bytes + cursor + 4, size)) return 0;
-        cursor += size + 4;
-    }
-    char path[1400], tmp[1400];
-    size_t n = strlen(primary);
-    if (n < 4 || strcmp(primary + n - 4, ".d2s") || n + 10 >= sizeof path) return 0;
-    snprintf(path, sizeof path, "%.*s.swcharm", (int)(n - 4), primary);
-    snprintf(tmp, sizeof tmp, "%.*s.swcharm.tmp", (int)(n - 4), primary);
-    FILE *file = fopen(tmp, "wb");
-    if (!file) return 0;
-    int ok = fwrite(charm_save.bytes, 1, charm_save.length, file) == charm_save.length &&
-             fflush(file) == 0 && fsync(fileno(file)) == 0;
-    if (fclose(file)) ok = 0;
-    if (!ok || rename(tmp, path)) { unlink(tmp); return 0; }
-    LOG("charm save: staged %u records in the character transaction", charm_save.count);
-    return 1;
-}
-
 static void charm_restore_loaded(uint8_t *base, uint64_t game, uint64_t player) {
-    const char *dm_save_committed_dir(void);
-    const char *wd = dm_save_committed_dir();
+    const char *wd = dm_save_workdir();
     const char *name = *(const char **)(player + 0x10);
     uint64_t inv = *(uint64_t *)(player + 0x90);
     unsigned cls = *(uint32_t *)(player + 4);
@@ -612,10 +472,7 @@ static void charm_restore_loaded(uint8_t *base, uint64_t game, uint64_t player) 
         offsets[i] = at;
         at += 4 + size;
     }
-    if (at != len || !charm_primary_matches(wd, name, bytes, count)) {
-        LOG("charm restore: sidecar does not match committed primary");
-        return;
-    }
+    if (at != len) return;
     int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
     uint64_t pos = *(uint64_t *)(player + 0x38);
     uint64_t room = pos ? *(uint64_t *)(pos + 0x20) : 0;

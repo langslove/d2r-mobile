@@ -787,11 +787,7 @@ elif RULE_RUN:
 
 obs = list(OBS.get(BUILD_ID, []))
 if NAME == 'main' and os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1':
-    obs.extend([
-        (0x6f2600, 24, "a9ba6ffc", "charm snapshot: begin native item list"),
-        (0x6f2f88, 25, "d10203a9", "charm snapshot: native record written"),
-        (0x6f26c4, 26, "2a1703e0", "charm snapshot: native item list result"),
-    ])
+    obs.append((0x6f5944, 23, "b9406fe8", "diagnostic: register native page-5 load object"))
 
 if RULE_RUN and PRIVATE_GATES:
     obs.append((0x43ecc8, 6, "b8686953", "private touch-run-v4 PRE-ldr; full800 host ABI"))
@@ -817,7 +813,7 @@ for off, oid, ow, why in obs:
     assert f'{w:08x}' == ow, f'观测门原指令不符 {off:#x}：{w:08x}'
     # 只许函数入口：dm_gate 只回写 x0–x8 / x30，宿主 C 代码可能改 x9–x17；入口处这些按 AAPCS64 不承载值（参数只在 x0–x7 / x8）
     # Function entries only: dm_gate writes back only x0–x8 / x30, and host C code may modify x9–x17; at entry these carry no values under AAPCS64 (arguments are only in x0–x7 / x8)
-    assert off in set(starts) or (oid, off) in ((6, 0x43ecc8), (25, 0x6f2f88), (26, 0x6f26c4)), f'private obs point not approved {off:#x}'
+    assert off in set(starts) or (oid, off) in ((6, 0x43ecc8), (23, 0x6f5944)), f'private obs point not approved {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'观测门与改写点冲突 {off:#x}'
     put_branch(off, site_obs(off, oid, w)); stat('obs')
 
