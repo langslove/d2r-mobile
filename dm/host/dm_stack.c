@@ -95,35 +95,50 @@ dm_stack_result dm_stack_c2s(uint8_t *base, const uint64_t *regs,
         *(uint8_t *)(data + 0x55) != 0)
         return DM_STACK_REJECTED;
 
-    // As in Plus, stock dispatch applies the potion effect or moves the original
-    // item to the belt. The remaining quantity returns to its original cell.
-    uint32_t x = *(uint32_t *)(pos + 0x10), y = *(uint32_t *)(pos + 0x14);
+    // Stage a single bottle while the original stack remains in its own cell.
+    // Stock dispatch still validates the request and applies the potion effect.
+    uint32_t cls = *(uint32_t *)(player + 4), x = 0, y = 0;
     uint64_t player_pos = *(uint64_t *)(player + 0x38);
     uint64_t room = player_pos ? *(uint64_t *)(player_pos + 0x20) : 0;
-    uint8_t bits[ITEM_BYTES];
+    uint8_t bits[ITEM_BYTES], command[512];
     int size = dm_item_write(base, item, bits);
-    if (!size || !room) return DM_STACK_REJECTED;
-    uint64_t remainder = dm_item_make(base, game, room, bits, size, NULL);
-    if (!remainder) return DM_STACK_REJECTED;
-    if (!*(uint64_t *)(remainder + 0x10) || !*(uint64_t *)(remainder + 0x38)) {
-        destroy(base, game, remainder);
+    if (!size || !room || cls > 7 || length > sizeof command)
+        return DM_STACK_REJECTED;
+
+    uint64_t bottle = dm_item_make(base, game, room, bits, size, NULL);
+    if (!bottle) return DM_STACK_REJECTED;
+    uint64_t bottle_data = *(uint64_t *)(bottle + 0x10);
+    uint64_t bottle_pos = *(uint64_t *)(bottle + 0x38);
+    int region = *(int32_t *)(base + 0x1dae684 + cls * 8 + 4);
+    int (*find_cell)(uint64_t, uint64_t, int, uint32_t *, uint32_t *, int) =
+        (void *)(base + 0x55f620);
+    if (!bottle_data || !bottle_pos || !find_cell(inv, bottle, region, &x, &y, 0) ||
+        !restore_stack(base, game, player, bottle, inv, x, y, 1)) {
+        destroy(base, game, bottle);
+        fprintf(stderr, "potion stack: could not stage one bottle from item %u\n", id);
         return DM_STACK_REJECTED;
     }
 
+    uint32_t bottle_id = *(uint32_t *)(bottle + 8);
+    memcpy(command, packet, length);
+    memcpy(command + (belt ? 1 : 10), &bottle_id, sizeof bottle_id);
     dispatching = 1;
     ((void (*)(uint64_t, uint64_t, const void *, uint32_t))(base + 0x6e5b40))(
-        game, player, (const void *)(uintptr_t)regs[2], length);
+        game, player, command, length);
     dispatching = 0;
-    uint64_t after = dm_diag_srv_item(id);
-    if (belt ? !after || *(uint32_t *)(after + 0xc) != 2
-             : after && *(uint64_t *)(after + 0x10)) {
-        destroy(base, game, remainder);
+
+    uint64_t after = dm_diag_srv_item(bottle_id);
+    if (belt ? after && *(uint32_t *)(after + 0xc) == 2
+             : !after || !*(uint64_t *)(after + 0x10)) {
+        set_quantity(base, player, item, count - 1);
         return DM_STACK_HANDLED;
     }
-    if (belt) set_quantity(base, player, after, 1);
-    if (!restore_stack(base, game, player, remainder, inv, x, y, count - 1)) {
-        fprintf(stderr, "potion stack: restore failed for item %u at %u,%u\n", id, x, y);
-        destroy(base, game, remainder);
-    }
-    return DM_STACK_HANDLED;
+
+    // Stock rejected the staged bottle. Undo its placement and leave the source
+    // untouched. The removal message matches stock inventory consumption.
+    ((void (*)(uint64_t))(base + 0x55e430))(after);
+    ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t))
+        (base + 0x642f70))(game, player, after, 0x20, 4, 0, 0, y, x);
+    destroy(base, game, after);
+    return DM_STACK_REJECTED;
 }
