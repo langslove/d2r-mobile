@@ -315,6 +315,83 @@ static void charm_reject_placement(uint64_t *regs, unsigned page) {
     atomic_store(&g_charm_reject_notice, page == 5 ? 2 : 1);
 }
 
+static const uint8_t *charm_item_size(uint8_t *base, uint64_t item) {
+    unsigned version = *(uint8_t *)(item + 0x1bd);
+    unsigned type = *(uint32_t *)(item + 4);
+    if (version < 1 || version > 3) return NULL;
+    uint64_t tables = *(uint64_t *)(base + 0x2d64a18 + version * 16);
+    if (!tables || type >= *(uint32_t *)(tables + 0x15c8)) return NULL;
+    uint64_t rows = *(uint64_t *)(tables + 0x15c0);
+    return rows ? (const uint8_t *)(rows + 0x1c0ull * type + 0x11e) : NULL;
+}
+
+/* 0x1f uses two packed coordinate pairs, for the target and held item.
+ * The stock transaction snapshot skips page 5. Use its lower-level
+ * inventory operations and the same three acknowledgments for grid 7. */
+static void charm_swap_page5(uint8_t *base, uint64_t game, uint64_t player, uint64_t inv,
+                             uint64_t held, uint64_t target, const uint8_t *packet) {
+    if (held == target || *(uint32_t *)(held + 0xc) != 4 ||
+        *(uint32_t *)(target + 0xc) || !charm_item(base, target)) return;
+    uint64_t held_data = *(uint64_t *)(held + 0x10);
+    uint64_t target_data = *(uint64_t *)(target + 0x10);
+    uint64_t pos = *(uint64_t *)(target + 0x38);
+    if (!held_data || !target_data || !pos || !*(uint64_t *)(held + 0x38) ||
+        *(uint64_t *)(held_data + 0xa0) != inv || *(uint64_t *)(target_data + 0xa0) != inv ||
+        *(uint8_t *)(target_data + 0x55) != 5 || *(uint8_t *)(target_data + 0xb8) != 8) return;
+    uint16_t xy[4];
+    memcpy(xy, packet + 13, sizeof xy);
+    unsigned old_x = *(uint32_t *)(pos + 0x10), old_y = *(uint32_t *)(pos + 0x14);
+    unsigned x = xy[2], y = xy[3];
+    const uint8_t *size = charm_item_size(base, held);
+    const uint8_t *old_size = charm_item_size(base, target);
+    if (old_x != xy[0] || old_y != xy[1] || !size || !old_size ||
+        size[0] != 1 || old_size[0] != 1 || !size[1] || !old_size[1] ||
+        x >= 12 || old_x >= 12 || y + size[1] > 7 || old_y + old_size[1] > 7) return;
+    int overlaps = 0;
+    for (unsigned row = 0; row < old_size[1]; ++row)
+        if (charm_grid_cell(inv, 7, old_x, old_y + row) != target) return;
+    for (unsigned row = 0; row < size[1]; ++row) {
+        uint64_t occupant = charm_grid_cell(inv, 7, x, y + row);
+        if (occupant && occupant != target) return;
+        overlaps |= occupant == target;
+    }
+    if (!overlaps) return;
+    unsigned cls = *(uint32_t *)(player + 4);
+    if (cls > 7) return;
+    int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
+    int (*insert)(uint64_t, uint64_t, int, int, int, int) = (void *)(base + 0x560740);
+    ((void (*)(uint64_t))(base + 0x55e430))(target);
+    if (!insert(inv, held, x, y, 7, region)) {
+        // Native insertion checks capacity and geometry before detaching held.
+        if (!insert(inv, target, old_x, old_y, 7, region)) {
+            LOG("charm swap: failed to restore original grid");
+            _Exit(EXIT_FAILURE);
+        }
+        return;
+    }
+
+    ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
+        *(uint8_t *)(game + 0x106), target, player, 0);
+    void (*mode)(uint64_t, int) = (void *)(base + 0x5ca8a0);
+    mode(held, 0);
+    mode(target, 4);
+    *(uint8_t *)(held_data + 0x54) = 0;
+    *(uint8_t *)(target_data + 0x54) = 0;
+    *(uint8_t *)(target_data + 0x55) = 0xff;
+    ((void (*)(uint64_t, uint64_t))(base + 0x561640))(inv, target);
+    *(uint32_t *)(held_data + 0x18) &= ~0x4000u;
+    *(uint32_t *)(target_data + 0x18) &= ~0x4000u;
+    void (*notify)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t) =
+        (void *)(base + 0x642f70);
+    *(uint8_t *)(target_data + 0x5c) = 5;
+    notify(game, player, target, 0x20, 4, 0, 5, 0, old_x | (uint64_t)old_y << 16);
+    *(uint8_t *)(target_data + 0x5c) = 0;
+    notify(game, player, held, 1, 2, 0, 5, 0, x | (uint64_t)y << 16);
+    notify(game, player, target, 1, 0x100000, 4, 0xff, 0, 0);
+    ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+    ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
+}
+
 static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
     uint64_t game = regs[0], player = regs[1];
     uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
@@ -328,11 +405,14 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
         uint64_t held = *(uint64_t *)(inv + 0x40);
         if (!held || *(uint32_t *)(held + 8) != id) return;
         uint64_t target = dm_diag_srv_item(other);
-        uint64_t data = target ? *(uint64_t *)(target + 0x10) : 0;
+        uint64_t data = target && *(uint32_t *)target == 4 ? *(uint64_t *)(target + 0x10) : 0;
         if (data && *(uint64_t *)(data + 0xa0) == inv) page = *(uint8_t *)(data + 0x55);
         if (!charm_page_accepts(page, charm_item(base, held))) {
             charm_reject_placement(regs, page);
             LOG("charm reject swap: held=%u target=%u page=%u", id, other, page);
+        } else if (page == 5) {
+            charm_consume_packet(regs);
+            if (data) charm_swap_page5(base, game, player, inv, held, target, packet);
         }
         return;
     }
@@ -425,9 +505,110 @@ static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
 
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
  * for the original 0x19 handler, as the reference host does. */
+/* Native 0x4e already contains the sorted coordinates. Its move transaction
+ * only supports stock pages. For page 5 update grid 7 in place so inventory
+ * links and the active charm stats stay attached throughout the move. */
+static void charm_sort_page5(uint8_t *base, uint64_t game, uint64_t player,
+                             const uint8_t *packet, uint32_t length) {
+    enum { width = 12, height = 7, capacity = width * height };
+    struct {
+        uint64_t item, pos;
+        unsigned old_x, old_y, x, y;
+    } moves[capacity];
+    uint64_t before[capacity] = {0}, after[capacity] = {0};
+    unsigned count = packet[6] + 1u;
+    uint32_t owner;
+    memcpy(&owner, packet + 2, sizeof owner);
+    if (!game || !player || count > capacity || length != 7 + 5 * count ||
+        owner != *(uint32_t *)(player + 8)) return;
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint32_t *)inv != 0x01020304 || *(uint64_t *)(inv + 0x40) ||
+        *(uint64_t *)(inv + 0x28) <= 7) return;
+    uint64_t grids = *(uint64_t *)(inv + 0x20);
+    if (!grids) return;
+    uint64_t grid = grids + 7 * 0x20;
+    if (*(uint8_t *)(grid + 0x10) != width || *(uint8_t *)(grid + 0x11) != height) return;
+    uint64_t *cells = *(uint64_t **)(grid + 0x18);
+    if (!cells) return;
+
+    unsigned seen = 0;
+    for (uint64_t item = *(uint64_t *)(inv + 0x10); item;) {
+        if (*(uint32_t *)item != 4) return;
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        if (!data) return;
+        uint64_t next = *(uint64_t *)(data + 0xb0);
+        if (*(uint8_t *)(data + 0x55) == 5) {
+            if (seen++ >= count || *(uint32_t *)(item + 0xc) ||
+                *(uint8_t *)(data + 0xb8) != 8 || *(uint64_t *)(data + 0xa0) != inv ||
+                !charm_item(base, item)) return;
+            uint32_t id = *(uint32_t *)(item + 8);
+            unsigned index = 0;
+            for (; index < count; ++index) {
+                uint32_t requested;
+                memcpy(&requested, packet + 8 + 5 * index, sizeof requested);
+                if (requested == id) break;
+            }
+            if (index == count) return;
+            uint64_t pos = *(uint64_t *)(item + 0x38);
+            unsigned version = *(uint8_t *)(item + 0x1bd);
+            unsigned type = *(uint32_t *)(item + 4);
+            uint64_t tables = version >= 1 && version <= 3 ?
+                *(uint64_t *)(base + 0x2d64a18 + version * 16) : 0;
+            if (!pos || !tables || type >= *(uint32_t *)(tables + 0x15c8)) return;
+            uint64_t rows = *(uint64_t *)(tables + 0x15c0);
+            if (!rows) return;
+            const uint8_t *size = (const uint8_t *)(rows + 0x1c0ull * type + 0x11e);
+            unsigned old_x = *(uint32_t *)(pos + 0x10), old_y = *(uint32_t *)(pos + 0x14);
+            unsigned x = packet[7 + 5 * index] & 15, y = packet[7 + 5 * index] >> 4;
+            if (size[0] != 1 || !size[1] || size[1] > 3 ||
+                old_x >= width || old_y >= height || x >= width ||
+                old_y + size[1] > height || y + size[1] > height) return;
+            for (unsigned row = 0; row < size[1]; ++row) {
+                unsigned src = (old_y + row) * width + old_x;
+                unsigned dst = (y + row) * width + x;
+                if (before[src] || after[dst]) return;
+                before[src] = after[dst] = item;
+            }
+            moves[seen - 1].item = item;
+            moves[seen - 1].pos = pos;
+            moves[seen - 1].old_x = old_x;
+            moves[seen - 1].old_y = old_y;
+            moves[seen - 1].x = x;
+            moves[seen - 1].y = y;
+        }
+        item = next;
+    }
+    if (seen != count || memcmp(cells, before, sizeof before) ||
+        !memcmp(before, after, sizeof before)) return;
+
+    memcpy(cells, after, sizeof after);
+    for (unsigned i = 0; i < count; ++i) {
+        *(uint32_t *)(moves[i].pos + 0x10) = moves[i].x;
+        *(uint32_t *)(moves[i].pos + 0x14) = moves[i].y;
+    }
+
+    /* Match native sort's remove-all-before-add ordering on the client. */
+    void (*notify)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t) =
+        (void *)(base + 0x642f70);
+    for (unsigned i = 0; i < count; ++i)
+        if (moves[i].old_x != moves[i].x || moves[i].old_y != moves[i].y)
+            notify(game, player, moves[i].item, 0x20, 4, 0, 5, 0,
+                   moves[i].old_x | (uint64_t)moves[i].old_y << 16);
+    for (unsigned i = 0; i < count; ++i)
+        if (moves[i].old_x != moves[i].x || moves[i].old_y != moves[i].y)
+            notify(game, player, moves[i].item, 0, 2, 0, 5, 0,
+                   moves[i].x | (uint64_t)moves[i].y << 16);
+    ((void (*)(uint64_t, uint64_t, int))(base + 0x64b220))(game, player, 0);
+}
+
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
     int dm_fs_charm_enabled(void);
     if (!dm_fs_charm_enabled() || !base) return;
+    if (length >= 7 && packet[0] == 0x4e && packet[1] == 5) {
+        charm_consume_packet(regs);
+        charm_sort_page5(base, regs[0], regs[1], packet, length);
+        return;
+    }
     if (length == 5 && packet[0] == 0x17) {
         charm_drop_page5(base, regs, packet);
         return;
