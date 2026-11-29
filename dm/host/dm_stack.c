@@ -48,7 +48,11 @@ static void set_quantity(uint8_t *base, uint64_t player, uint64_t item, int coun
             client, item, 1, QUANTITY, count, 0);
 }
 
+static void collect_bag_stacks(uint8_t *base, uint64_t game, uint64_t player);
+
 void dm_stack_srv_tick(uint8_t *base, uint64_t game, uint64_t player) {
+    if (*(uint32_t *)(game + 0x170) % 25 == 0)
+        collect_bag_stacks(base, game, player);
     // A legacy compact record carries no quantity. Only live, placed items
     // with that record flag qualify. set_quantity clears it after conversion.
     if ((*(uint32_t *)(game + 0x170) & 7) != 0) return;
@@ -174,6 +178,60 @@ void dm_stack_compact_tick(uint8_t *base, uint64_t game, uint64_t player) {
             set_quantity(base, player, target->item, target->count);
             fprintf(stderr, "potion stack: compact id=%u %u->%u\n",
                     target->id, before, target->count);
+        }
+    }
+}
+
+static void collect_bag_stacks(uint8_t *base, uint64_t game, uint64_t player) {
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint64_t *)(inv + 0x40)) return;
+    uint64_t grids = *(uint64_t *)(inv + 0x20);
+    if (!grids || *(uint64_t *)(inv + 0x28) <= 2) return;
+    uint64_t grid = grids + 0x40;
+    const uint64_t *cells = *(const uint64_t **)(grid + 0x18);
+    unsigned width = *(uint8_t *)(grid + 0x10);
+    unsigned height = *(uint8_t *)(grid + 0x11);
+    if (!cells || !width || width * height > 256) return;
+
+    struct { uint32_t code; uint64_t item; int count; } open[15];
+    unsigned kinds = 0;
+    for (unsigned i = 0; i < width * height; ++i) {
+        uint64_t item = cells[i];
+        if (!item || *(uint32_t *)(item + 0xc) != 0) continue;
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        uint64_t pos = *(uint64_t *)(item + 0x38);
+        if (!data || !pos || *(uint64_t *)(data + 0xa0) != inv ||
+            *(uint8_t *)(data + 0x55) != 0 ||
+            *(uint32_t *)(pos + 0x10) != i % width ||
+            *(uint32_t *)(pos + 0x14) != i / width || !is_potion(base, item))
+            continue;
+        int count = quantity(base, item);
+        if (count < 1 || count > MAX_STACK) continue;
+        uint32_t code = item_code(base, item);
+        unsigned k = 0;
+        while (k < kinds && open[k].code != code) ++k;
+        if (k == kinds) {
+            if (kinds == sizeof open / sizeof open[0]) continue;
+            ++kinds;
+            open[k].code = code;
+            open[k].item = 0;
+        }
+        if (open[k].item) {
+            int move = MAX_STACK - open[k].count;
+            if (move > count) move = count;
+            open[k].count += move;
+            set_quantity(base, player, open[k].item, open[k].count);
+            count -= move;
+            if (open[k].count == MAX_STACK) open[k].item = 0;
+            if (!count) {
+                remove_staged(base, game, player, item, i % width, i / width);
+                continue;
+            }
+            set_quantity(base, player, item, count);
+        }
+        if (count < MAX_STACK) {
+            open[k].item = item;
+            open[k].count = count;
         }
     }
 }
