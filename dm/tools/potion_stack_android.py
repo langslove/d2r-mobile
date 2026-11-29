@@ -1,11 +1,33 @@
 """Add potion tables to an existing, complete Custom Plus Android runtime."""
 import argparse
+import json
+import re
 from pathlib import Path
 import shutil
 import tempfile
 
-from inventory12x7_android import casc, entries, overlay_contract, resource
+from inventory12x7_android import LAYOUT, PANEL, casc, entries, overlay_contract, resource
 import stack_potions
+
+
+def potion_badges(layout):
+    anchor = re.search(r'^([ ]*)\{ "type": "TextBoxWidget", "name": "TouchBagCount0"', layout, re.M)
+    if not anchor:
+        raise ValueError("Missing Custom Plus inventory count widget")
+    widgets = []
+    for cell in range(84):
+        x, y = cell % 12, cell // 12
+        widgets.append(anchor[1] + json.dumps({
+            "type": "TextBoxWidget", "name": f"TouchPotionQty{cell}",
+            "fields": {
+                "rect": {"x": 114 + x * 98, "y": 599 + y * 98 + 54,
+                         "width": 92, "height": 40},
+                "text": "",
+                "style": {"fontColor": "$FontColorGoldYellow", "pointSize": 32,
+                          "alignment": {"h": "right", "v": "center"}},
+            },
+        }) + ",\n")
+    return layout[:anchor.start()] + "".join(widgets) + layout[anchor.start():]
 
 
 def build(baseline, romfs, output):
@@ -15,7 +37,7 @@ def build(baseline, romfs, output):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         replacements, _ = stack_potions.build(romfs, work)
-        replacements = {path: Path(payload) for path, payload in replacements.items()}
+        tables = {path: Path(payload) for path, payload in replacements.items()}
         for variant in variants:
             data = variant / "data"
             if not (data / ".build.config").is_file():
@@ -32,6 +54,13 @@ def build(baseline, romfs, output):
                 for archive in (romfs / "data").glob("00-*.data"):
                     (tree / "data" / archive.name).touch(exist_ok=True)
                 before = {row[0]: row for row in entries(tree)}
+                replacements = dict(tables)
+                for index, group in enumerate(("controller/console/switch", "0touch_console_switch_lay")):
+                    path = LAYOUT + group + PANEL
+                    panel = Path(scratch) / f"inventory-{index}.json"
+                    layout = resource(tree / "data", before[path]).decode("utf-8-sig")
+                    panel.write_text(potion_badges(layout), encoding="utf8")
+                    replacements[path] = panel
                 rows = []
                 for path in replacements:
                     fields = [""] * 11

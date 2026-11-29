@@ -2470,6 +2470,45 @@ void dm_charm_reject_notice_pump(void) {
     ((void (*)(const char *, void *))(main->base + 0x3d8b74))(text, message);
 }
 
+static void ui_potion_badges(module_t *m, uint64_t panel, unsigned page) {
+    // The widgets use the existing inventory panel's geometry and renderer.
+    if (!ui_find(panel, "TouchPotionQty0", 0)) return;
+    uint8_t *b = (uint8_t *)m->base;
+    uint64_t player = page == 0 ?
+        ((uint64_t (*)(uint32_t))(b + 0x45f9d0))(*(uint32_t *)(b + 0x2d20e4c)) : 0;
+    uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
+    uint64_t grids = inv && *(uint64_t *)(inv + 0x28) > 2 ? *(uint64_t *)(inv + 0x20) : 0;
+    uint64_t grid = grids ? grids + 0x40 : 0;
+    const uint64_t *cells = grid && *(uint8_t *)(grid + 0x10) == 12 &&
+        *(uint8_t *)(grid + 0x11) == 7 ? *(const uint64_t **)(grid + 0x18) : NULL;
+    static const char potion[][4] = {
+        "hp1", "hp2", "hp3", "hp4", "hp5", "mp1", "mp2", "mp3", "mp4", "mp5",
+        "rvs", "rvl", "vps", "yps", "wms"
+    };
+    for (unsigned i = 0; i < 84; ++i) {
+        unsigned count = 0;
+        uint64_t item = cells ? cells[i] : 0;
+        if (item && *(uint32_t *)item == 4 && *(uint32_t *)(item + 0xc) == 0) {
+            uint32_t code = ((uint32_t (*)(uint64_t))(b + 0x570260))(item);
+            for (unsigned k = 0; k < sizeof potion / sizeof potion[0]; ++k) {
+                if (memcmp(&code, potion[k], 3)) continue;
+                count = ((unsigned (*)(uint64_t, int, int))(b + 0x5b9290))(item, 70, 0);
+                break;
+            }
+        }
+        char name[24], text[4] = "";
+        snprintf(name, sizeof name, "TouchPotionQty%u", i);
+        unsigned length = count > 1 && count <= 99 ? snprintf(text, sizeof text, "%u", count) : 0;
+        uint64_t widget = ui_find(panel, name, 0);
+        if (!widget || *(uint64_t *)widget != (uint64_t)b + 0x20ba4c8) continue;
+        const char *old = *(const char **)(widget + 0x88);
+        if (*(uint64_t *)(widget + 0x90) == length && (!length || (old && !memcmp(old, text, length))))
+            continue;
+        ((void *(*)(uint64_t, const char *, uint64_t))(b + 0x136e5c))(widget + 0x88, text, length);
+        ((void (*)(uint64_t))(b + 0xadc434))(widget);
+    }
+}
+
 static void ui_charm_tabs_pump(uint64_t root) {
     int dm_fs_charm_enabled(void);
     if (!dm_fs_charm_enabled()) return;
@@ -2519,6 +2558,7 @@ static void ui_charm_tabs_pump(uint64_t root) {
     ui_move_ours(hi1, charm ? 252 : 99999);
     uint64_t count = ui_find(panel, "TouchBagCount0", 0);
     module_t *m = main_module();
+    if (m) ui_potion_badges(m, panel, *page);
     if (count && m && *(uint64_t *)count == (uint64_t)m->base + 0x20ba4c8) {
         int dm_charm_used_cells(int page);
         char text[48];
