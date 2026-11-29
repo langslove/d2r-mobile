@@ -2431,11 +2431,30 @@ static void ui_pages_pump(module_t *m, uint64_t root) {   // 个人页上把自�
 // Rect +0x70 x, +0x78 width; after changing, call vtable +0x10 to re-layout (same as the safe-area portrait move). A value that is not what we last wrote = the panel was rebuilt or the game re-laid it out, so the current value is taken as the original
 // One controlled page-0 -> page-5 -> page-0 probe. Only the view selector
 // changes. The guest retains all item ownership and replication.
+static void ui_charm_reject_notice(uint64_t root) {
+    int dm_charm_take_reject_notice(void);
+    int notice = dm_charm_take_reject_notice();
+    module_t *main = main_module();
+    if (!notice || !main || !ui_panel(root, "NotificationPanel")) return;
+
+    // Plus dispatches NotificationMessage/SystemNotification on the client UI
+    // thread with a UTF-8 C string and a four-word notification descriptor.
+    static const char *const zh[] = { "护身符只能放在护身符页", "护身符页只能放护身符" };
+    static const char *const en[] = { "Charms can only go on the charm page", "Only charms can go on the charm page" };
+    const char *text = (dm_lang_zh() ? zh : en)[notice - 1];
+    uint64_t message[4] = { UINT64_C(0xd106c9eabf113da5), UINT64_C(0x8fa6af1ab5b75b23), 0, 1 };
+    ((void (*)(const char *, void *))(main->base + 0x3d8b74))(text, message);
+    LOG("charm notice: %d", notice);
+}
+
 static void ui_charm_tabs_pump(uint64_t root) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled()) return;
+    static uint32_t last_stash_charm;
+    ui_charm_reject_notice(root);
     uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
     if (!panel || !*(uint8_t *)(panel + 0x50)) {
+        last_stash_charm = 0;
         atomic_store(&g_charm_tab_request, 0);
         atomic_store(&g_charm_pad_active, 0);
         return;
@@ -2455,8 +2474,18 @@ static void ui_charm_tabs_pump(uint64_t root) {
     // Keep their native shoulder navigation while those panels are open.
     uint64_t stash = ui_panel(root, "BankExpansionLayout");
     uint64_t cube = ui_panel(root, "HoradricCubeLayout");
-    int paired = (stash && *(uint8_t *)(stash + 0x50)) ||
-                 (cube && *(uint8_t *)(cube + 0x50));
+    int stash_open = stash && *(uint8_t *)(stash + 0x50);
+    int paired = stash_open || (cube && *(uint8_t *)(cube + 0x50));
+    dm_cursor_item_info hovered;
+    uint32_t stash_charm = 0;
+    if (stash_open && info.valid && !info.holding && dm_cursor_item(&hovered) &&
+        hovered.container == DM_ITEM_AT_STASH && !memcmp(hovered.code, "cm", 2))
+        stash_charm = hovered.id;
+    if (!request && stash_charm && stash_charm != last_stash_charm && *page == 0) {
+        request = 2;
+        LOG("charm tabs: stash hover id=%u", stash_charm);
+    }
+    last_stash_charm = stash_charm;
     atomic_store(&g_charm_pad_active, info.valid && !paired);
     if (request && info.valid && (*page == 0 || *page == 5)) {
         *page = request == 2 ? 5 : 0;

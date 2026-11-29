@@ -303,6 +303,18 @@ static int charm_page_accepts(unsigned page, int charm) {
 static int charm_transfer_to_page5(uint8_t *, uint64_t, uint64_t, uint64_t,
                                    uint64_t, unsigned);
 
+// The packet hook only signals the game UI thread; it must not dispatch UI messages.
+static atomic_int g_charm_reject_notice;
+
+int dm_charm_take_reject_notice(void) {
+    return atomic_exchange(&g_charm_reject_notice, 0);
+}
+
+static void charm_reject_placement(uint64_t *regs, unsigned page) {
+    charm_consume_packet(regs);
+    atomic_store(&g_charm_reject_notice, page == 5 ? 2 : 1);
+}
+
 static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
     uint64_t game = regs[0], player = regs[1];
     uint64_t inv = player ? *(uint64_t *)(player + 0x90) : 0;
@@ -319,7 +331,7 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
         uint64_t data = target ? *(uint64_t *)(target + 0x10) : 0;
         if (data && *(uint64_t *)(data + 0xa0) == inv) page = *(uint8_t *)(data + 0x55);
         if (!charm_page_accepts(page, charm_item(base, held))) {
-            charm_consume_packet(regs);
+            charm_reject_placement(regs, page);
             LOG("charm reject swap: held=%u target=%u page=%u", id, other, page);
         }
         return;
@@ -381,7 +393,7 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
         LOG("charm reject: held=%u page=%u (%u,%u) occupant=%u owner=%#llx",
             id, page, x, y, occupant ? *(uint32_t *)(occupant + 8) : 0,
             (unsigned long long)*(uint64_t *)(data + 0xa0));
-        charm_consume_packet(regs);
+        charm_reject_placement(regs, page);
         return;
     }
     if (!charm || page != 5) return;
