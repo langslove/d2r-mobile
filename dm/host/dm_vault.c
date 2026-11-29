@@ -338,17 +338,18 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
     }
 
     // 0x54 carries source page at +5 and destination page at +13.
-    if (other != 4 || page != 0) return;
+    if ((other != 3 && other != 4) || page != 0) return;
     uint64_t item = dm_diag_srv_item(id);
     uint64_t data = item ? *(uint64_t *)(item + 0x10) : 0;
     if (!data || *(uint32_t *)(item + 0xc) != 0 ||
-        *(uint64_t *)(data + 0xa0) != inv || *(uint8_t *)(data + 0x55) != 4 ||
+        *(uint64_t *)(data + 0xa0) != inv || *(uint8_t *)(data + 0x55) != other ||
         charm_page_accepts(page, charm_item(base, item))) return;
     int (*near)(uint64_t, uint64_t, int, int) = (void *)(base + 0x650d10);
-    if (!(near(game, player, 0x10b, 0x32) & 1)) return;
+    if (other == 4 && !(near(game, player, 0x10b, 0x32) & 1)) return;
+    if (other == 3 && !((uint64_t (*)(uint64_t))(base + 0x565e50))(player)) return;
     charm_consume_packet(regs);
-    if (!charm_transfer_to_page5(base, game, player, inv, item, 4))
-        LOG("charm quick transfer refused: id=%u remains in personal stash", id);
+    if (!charm_transfer_to_page5(base, game, player, inv, item, other))
+        LOG("charm quick transfer refused: id=%u remains on page %u", id, other);
 }
 
 static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
