@@ -161,8 +161,8 @@ static void host_preload(int argc, char **argv) {
         uint32_t instruction;
         memcpy(&instruction, module->base + snapshot_site, sizeof instruction);
         if ((instruction & 0xfc000000u) == 0x14000000u) {
-            void dm_fs_charm_diagnostic(void);
-            dm_fs_charm_diagnostic();
+            void dm_fs_enable_charm(void);
+            dm_fs_enable_charm();
         }
     }
     uint64_t ta = now_ns();

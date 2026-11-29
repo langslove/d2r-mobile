@@ -199,12 +199,12 @@ static void charm_quick_drop_key(uint64_t *buttons) {
     if (!pressed) { down = consumed = 0; return; }
     if (!down) {
         down = 1;
-        int dm_fs_charm_diagnostic_enabled(void);
+        int dm_fs_charm_enabled(void);
         dm_hud_info hud;
         dm_hud_get(&hud);
         dm_cursor_item_info item;
         module_t *main = main_module();
-        if (dm_fs_charm_diagnostic_enabled() && main && hud.valid && !hud.holding &&
+        if (dm_fs_charm_enabled() && main && hud.valid && !hud.holding &&
             dm_cursor_item(&item) && item.page == 5 && !memcmp(item.code, "cm", 2)) {
             uint8_t drop[5] = { 0x17 };
             memcpy(drop + 1, &item.id, sizeof item.id);
@@ -2468,12 +2468,11 @@ void dm_charm_reject_notice_pump(void) {
     const char *text = (dm_lang_zh() ? zh : en)[notice - 1];
     uint64_t message[4] = { UINT64_C(0xd106c9eabf113da5), UINT64_C(0x8fa6af1ab5b75b23), 0, 1 };
     ((void (*)(const char *, void *))(main->base + 0x3d8b74))(text, message);
-    LOG("charm notice: native SystemNotification dispatched, reason=%d", notice);
 }
 
 static void ui_charm_tabs_pump(uint64_t root) {
-    int dm_fs_charm_diagnostic_enabled(void);
-    if (!dm_fs_charm_diagnostic_enabled()) return;
+    int dm_fs_charm_enabled(void);
+    if (!dm_fs_charm_enabled()) return;
     static uint32_t last_hover_charm;
     uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
     if (!panel || !*(uint8_t *)(panel + 0x50)) {
@@ -2509,13 +2508,11 @@ static void ui_charm_tabs_pump(uint64_t root) {
         hover_charm = hovered.id;
     if (!request && hover_charm && hover_charm != last_hover_charm && *page == 0) {
         request = 2;
-        LOG("charm tabs: %s hover id=%u", hovered.container == DM_ITEM_AT_CUBE ? "cube" : "stash", hover_charm);
     }
     last_hover_charm = hover_charm;
     atomic_store(&g_charm_pad_active, info.valid && !paired);
     if (request && info.valid && (*page == 0 || *page == 5)) {
         *page = request == 2 ? 5 : 0;
-        LOG("charm tabs: requested page %u", *page);
     }
     int charm = *page == 5;
     ui_move_ours(hi0, charm ? 99999 : 114);
@@ -2536,50 +2533,6 @@ static void ui_charm_tabs_pump(uint64_t root) {
             ((void (*)(uint64_t))(m->base + 0xadc434))(count);
         }
     }
-}
-
-static void ui_charm_grid_probe(uint64_t root, uint64_t frame) {
-    int dm_fs_charm_diagnostic_enabled(void);
-    if (!dm_fs_charm_diagnostic_enabled()) return;
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("DM_CHARM_PROBE_PAGE5");
-        enabled = value && !strcmp(value, "1");
-    }
-    if (!enabled) return;
-    static dm_wref ref;
-    static uint64_t start;
-    static int phase;
-    if (phase == 2) return;
-    uint64_t panel = ui_panel(root, "PlayerInventoryExpansionLayout");
-    uint64_t grid = panel ? ui_find(panel, "grid", 0) : 0;
-    if (!grid || !*(uint8_t *)(grid + 0x50)) return;
-    if (dm_wref_get(&ref) != grid) {
-        if (phase) {
-            LOG("charm grid probe: inventory rebuilt; stopping");
-            phase = 2;
-            return;
-        }
-        dm_wref_set(&ref, grid);
-        start = frame;
-        LOG("charm grid probe: grid=%#llx initial page=%u",
-            (unsigned long long)grid, *(uint8_t *)(grid + 0x630));
-    }
-    if (frame - start < 180) return;
-    dm_hud_info info;
-    dm_hud_get(&info);
-    if (!info.valid || info.holding) return;
-    uint8_t *page = (uint8_t *)(grid + 0x630);
-    uint8_t expected = phase ? 5 : 0;
-    if (*page != expected) {
-        LOG("charm grid probe: expected page %u, observed %u; stopping", expected, *page);
-        phase = 2;
-        return;
-    }
-    *page = phase ? 0 : 5;
-    LOG("charm grid probe: selector %u -> %u", expected, *page);
-    start = frame;
-    phase++;
 }
 
 static void ui_widestash_pump(uint64_t root) {
@@ -3122,7 +3075,7 @@ void dm_ui_mouse_pump(void) {   // 游戏取手柄处调（hle_hid fill，主线
                 else fix = 0; }
             if (th) { ui_auto_key(th); tnext = fr + 8; } } } }
     { module_t *pm = main_module(); uint64_t proot = 0; if (pm) { memcpy(&proot, pm->base + 0x2f05458, 8); int32_t pw = *(int32_t *)(pm->base + 0x211da38), phh = *(int32_t *)(pm->base + 0x211da3c);
-        static uint64_t pf = UINT64_MAX; if (proot && pw > 0 && phh > 0 && pf != fr) { pf = fr; { static int dd; const char *dn; if (!dd && (dn = getenv("DM_UI_DUMP")) && atomic_load(&g_taps_base) && fr >= atomic_load(&g_taps_base) + (getenv("DM_UI_DUMP_AT") ? atoi(getenv("DM_UI_DUMP_AT")) : 45)) { dd = 1; ui_dump(proot, 0, dn, 0, pm); } } int tm = ui_touch_mode(); if (tm) ui_wtap_pump(pm, proot, pw, phh); if (tm) ui_long_pump(); ui_target_pump(pm, fr); if (tm) ui_use_pump(); if (tm) ui_buy_pump(pw, phh); ui_item_pump(proot, pw, phh); ui_ptr_pump(pm, proot, pw, phh); if (tm) ui_drag_pump(pm, proot, pw, phh); UI_MOUSE_ITEM_PUMPS(pm, proot, pw, phh); { int lu = atomic_load(&g_load_up); dm_uiscreen_set_ingame(ui_panel(proot, "HUDPanel") && !(lu < 0 ? ui_find(proot, "LoadScreenPanel", 0) != 0 : lu)); } ui_safe_pump(pm, proot, fr); ui_lift_pump(proot, fr); ui_note_dock_pump(proot); ui_trove_tabs_pump(pm, proot, fr); ui_minimap_pump(pm, proot, pw, phh, fr); ui_map_pump(pm, proot); ui_map_geom_pump(pm, proot); ui_boss_pct_pump(pm, proot); ui_npcdlg_pump(proot); ui_map_center(pm, proot, *(volatile int32_t *)(pm->base + 0x2d5c748)); if (tm) ui_bind_pump(proot, fr); if (tm) swaptab_pump(proot); if (tm) ui_mercpg_pump(pm, proot, fr); ui_widestash_pump(proot); ui_charm_grid_probe(proot, fr); ui_charm_tabs_pump(proot); mv_audit_pump(proot, fr); ui_pages_pump(pm, proot); } } }
+        static uint64_t pf = UINT64_MAX; if (proot && pw > 0 && phh > 0 && pf != fr) { pf = fr; { static int dd; const char *dn; if (!dd && (dn = getenv("DM_UI_DUMP")) && atomic_load(&g_taps_base) && fr >= atomic_load(&g_taps_base) + (getenv("DM_UI_DUMP_AT") ? atoi(getenv("DM_UI_DUMP_AT")) : 45)) { dd = 1; ui_dump(proot, 0, dn, 0, pm); } } int tm = ui_touch_mode(); if (tm) ui_wtap_pump(pm, proot, pw, phh); if (tm) ui_long_pump(); ui_target_pump(pm, fr); if (tm) ui_use_pump(); if (tm) ui_buy_pump(pw, phh); ui_item_pump(proot, pw, phh); ui_ptr_pump(pm, proot, pw, phh); if (tm) ui_drag_pump(pm, proot, pw, phh); UI_MOUSE_ITEM_PUMPS(pm, proot, pw, phh); { int lu = atomic_load(&g_load_up); dm_uiscreen_set_ingame(ui_panel(proot, "HUDPanel") && !(lu < 0 ? ui_find(proot, "LoadScreenPanel", 0) != 0 : lu)); } ui_safe_pump(pm, proot, fr); ui_lift_pump(proot, fr); ui_note_dock_pump(proot); ui_trove_tabs_pump(pm, proot, fr); ui_minimap_pump(pm, proot, pw, phh, fr); ui_map_pump(pm, proot); ui_map_geom_pump(pm, proot); ui_boss_pct_pump(pm, proot); ui_npcdlg_pump(proot); ui_map_center(pm, proot, *(volatile int32_t *)(pm->base + 0x2d5c748)); if (tm) ui_bind_pump(proot, fr); if (tm) swaptab_pump(proot); if (tm) ui_mercpg_pump(pm, proot, fr); ui_widestash_pump(proot); ui_charm_tabs_pump(proot); mv_audit_pump(proot, fr); ui_pages_pump(pm, proot); } } }
     if (atomic_load(&g_fe_name_open) && atomic_load(&g_ut_phase) == 2) {   // 起名页：点输入框（底板 / 文本框）= 重新弹系统键盘，不发鼠标点击 | naming page: tapping the input box (backplate / text box) = pop up the system keyboard again, no mouse click is sent
         module_t *nm = main_module(); uint64_t nroot = 0; if (nm) memcpy(&nroot, nm->base + 0x2f05458, 8); uint64_t pn = nroot ? ui_find(nroot, "CharacterCreateNamePanel", 0) : 0;
         if (pn && nm) { int32_t w = *(int32_t *)(nm->base + 0x211da38), h = *(int32_t *)(nm->base + 0x211da3c); uint64_t v = atomic_load(&g_ut_xy);

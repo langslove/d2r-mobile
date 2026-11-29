@@ -426,8 +426,8 @@ static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
  * for the original 0x19 handler, as the reference host does. */
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
-    int dm_fs_charm_diagnostic_enabled(void);
-    if (!dm_fs_charm_diagnostic_enabled() || !base) return;
+    int dm_fs_charm_enabled(void);
+    if (!dm_fs_charm_enabled() || !base) return;
     if (length == 5 && packet[0] == 0x17) {
         charm_drop_page5(base, regs, packet);
         return;
@@ -925,8 +925,8 @@ static void charm_pick_ground(uint8_t *base, uint64_t *regs, const uint8_t *pack
 }
 
 void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍（diag.c hud_tick）；不在局内 player 为 0 | Server tick (hud_tick in diag.c); player is 0 when not in a run
-    int dm_fs_charm_diagnostic_enabled(void);
-    if (dm_fs_charm_diagnostic_enabled()) {
+    int dm_fs_charm_enabled(void);
+    if (dm_fs_charm_enabled()) {
         charm_count_cells(b, player);
         charm_persistence_tick(b, G, player);
     }

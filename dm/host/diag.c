@@ -1380,8 +1380,8 @@ static int cube_pickup_rewrite(const uint64_t *regs, uint8_t out[4 + 25]) {
     }
     uint32_t mode = 0; if (!u || !tk_rd(u + 0xC, &mode, 4) || mode != 3) return 0;   // 3 = 在地上 | 3 = on the ground
     int (*is_type)(uint64_t, int) = (void *)(m->base + 0x574bc0); int (*stackable)(uint64_t) = (void *)(m->base + 0x5722f0);
-    int dm_fs_charm_diagnostic_enabled(void);
-    if (dm_fs_charm_diagnostic_enabled() && is_type(u, 13)) return 0;
+    int dm_fs_charm_enabled(void);
+    if (dm_fs_charm_enabled() && is_type(u, 13)) return 0;
     if (is_type(u, 0x16) || is_type(u, 0x12) || stackable(u)) return 0;
     if (!tk_rd(p + 0xd8, &game, 8) || !game || !tk_rd(p + 0x90, &inv, 8) || !inv) return 0;
     if (((autoplace_res (*)(uint64_t, uint64_t, uint64_t))(m->base + 0x646840))(game, p, u).ok) return 0;

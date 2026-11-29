@@ -452,8 +452,8 @@ static _Atomic uint64_t g_save_commits;   // 成功提交过几次（前端进�
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
 int (*g_dm_charm_pre_commit_hook)(const char *);
 static int g_charm_enabled;
-void dm_fs_charm_diagnostic(void) { g_charm_enabled = 1; }
-int dm_fs_charm_diagnostic_enabled(void) { return g_charm_enabled; }
+void dm_fs_enable_charm(void) { g_charm_enabled = 1; }
+int dm_fs_charm_enabled(void) { return g_charm_enabled; }
 HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整树 clone 后与已提交目录原子互换（renamex_np RENAME_SWAP）", Result, h_fs_Commit, const char *name) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
