@@ -225,8 +225,6 @@ static int pages_save(const char *wd) {   // 写进工作目录（临时文件�
     return 0;
 }
 static void pages_flip(uint8_t *b, uint64_t G, uint64_t player, int dir) {
-    int dm_fs_charm_diagnostic_enabled(void);
-    int volatile_only = dm_fs_charm_diagnostic_enabled();
     if (g_ppend) { LOG("个人仓库：上一次翻页还没落盘，这次不翻"); return; }
     int tgt = g_pcur + dir; if (tgt < 0 || tgt >= PGN) return;   // 不回绕（同原版共享页） | No wrap-around (same as the original game's shared pages)
     uint64_t t0 = pf_now(); pend_clear();
@@ -243,15 +241,15 @@ static void pages_flip(uint8_t *b, uint64_t G, uint64_t player, int dir) {
     ppage left = { 0, g_pp[tgt].n ? calloc((size_t)g_pp[tgt].n, sizeof(pitem)) : NULL };
     for (int i = 0; i < g_pp[tgt].n; i++) { pitem *pi = &g_pp[tgt].it[i]; uint64_t nu = dm_item_make(b, G, 0, pi->bits, pi->len, NULL), nd = nu ? *(uint64_t *)(nu + 0x10) : 0, ip = nu ? *(uint64_t *)(nu + 0x38) : 0;
         if (nd && ip) { *(uint8_t *)(nd + 0x55) = 4; *(int32_t *)(ip + 0x10) = pi->x; *(int32_t *)(ip + 0x14) = pi->y; uint64_t one = nu, ox = 0; ((int (*)(uint64_t, uint64_t, uint64_t *, uint64_t *))(b + 0x6f1940))(G, player, &one, &ox); }
-        if (nd && *(uint64_t *)(nd + 0xa0)) { ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t))(b + 0x642f70))(G, player, nu, 1, 2, 0, 4, 0, (uint64_t)pi->x | (uint64_t)pi->y << 16); if (!volatile_only) pitem_dup(&g_pB, pi); free(pi->bits); keep++; }
+        if (nd && *(uint64_t *)(nd + 0xa0)) { ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, uint64_t))(b + 0x642f70))(G, player, nu, 1, 2, 0, 4, 0, (uint64_t)pi->x | (uint64_t)pi->y << 16); pitem_dup(&g_pB, pi); free(pi->bits); keep++; }
         else { if (nu) ((void (*)(uint64_t, uint64_t))(b + 0x658be0))(G, nu); left.it[left.n++] = *pi; LOG("【红】个人仓库：第 %d 页第 %d 件放不回格 %d,%d，留在侧文件里", tgt + 1, i + 1, pi->x, pi->y); } }
     free(g_pp[tgt].it); g_pp[tgt] = left;   // 放不回的（不该有）留在目标页槽里，下次翻走时和格里的一起存 | Items that cannot be put back (should not happen) stay in the target page slot and are saved together with those in the grid on the next flip away
-    if (!volatile_only) for (int i = 0; i < out.n; i++) pitem_dup(&g_pA, &out.it[i]);   // 格里搬出的（并进残留之前） | Moved out of the grid (before merging leftovers)
-    if (!volatile_only) for (int i = 0; i < g_pp[g_pcur].n; i++) pitem_dup(&g_pS0, &g_pp[g_pcur].it[i]);
+    for (int i = 0; i < out.n; i++) pitem_dup(&g_pA, &out.it[i]);   // 格里搬出的（并进残留之前） | Moved out of the grid (before merging leftovers)
+    for (int i = 0; i < g_pp[g_pcur].n; i++) pitem_dup(&g_pS0, &g_pp[g_pcur].it[i]);
     if (g_pp[g_pcur].n) { LOG("【红】个人仓库：第 %d 页槽里有 %d 件放不回的，并进这次搬出的", g_pcur + 1, g_pp[g_pcur].n); pitem *m = realloc(out.it, sizeof(pitem) * (size_t)(out.n + g_pp[g_pcur].n)); if (m) { out.it = m; memcpy(out.it + out.n, g_pp[g_pcur].it, sizeof(pitem) * (size_t)g_pp[g_pcur].n); out.n += g_pp[g_pcur].n; free(g_pp[g_pcur].it); g_pp[g_pcur].it = NULL; g_pp[g_pcur].n = 0; } }
     g_pp[g_pcur] = out;
     int from = g_pcur;
-    if (!volatile_only) {
+    {
         g_pfrom = from;
         g_pto = tgt;
         const char *wd = dm_save_workdir();
@@ -264,8 +262,8 @@ static void pages_flip(uint8_t *b, uint64_t G, uint64_t player, int dir) {
     g_pcur = tgt;
     atomic_store(&g_pcur_pub, g_pcur);
     ((void (*)(uint64_t, int))(b + 0x5cadb0))(player, 1);
-    int sv = volatile_only || getenv("DM_TEST_PG_NOSAVE") ? -9 : dm_request_save();
-    g_pmade = volatile_only ? 0 : dm_fs_commit_count();
+    int sv = getenv("DM_TEST_PG_NOSAVE") ? -9 : dm_request_save();
+    g_pmade = dm_fs_commit_count();
     g_pmore = 0;
     LOG("个人仓库：第 %d → %d 页，搬出 %d 件、放回 %d 件，用时 %.2f 毫秒；请游戏存盘 → %d", from + 1, tgt + 1, n, keep, (pf_now() - t0) / 1e6, sv);
     if (getenv("DM_TEST_PG_TAKE")) {   // 测试开关 DM_TEST_PG_TAKE=1：翻完当拍（第一次存盘前）把格里的件全部拿走（摘下 → 通知 → 释放，同卖掉），验「翻页后又把东西全拿走」不被当成翻页前 | Test switch DM_TEST_PG_TAKE=1: in the tick of the turn (before the first save) take every item out of the grid (remove -> notify -> free, same as selling), to check that 'took everything out after the turn' is not mistaken for 'before the turn'

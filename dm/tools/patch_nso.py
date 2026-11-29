@@ -1001,7 +1001,7 @@ if RULE_RUN:
         'touch-run-v4：原通用合法移动仅player0请求Walk2规范为Run3，非player与其它请求保原，w8/原资格不改')
 
 # Diagnostic only: these sites change page semantics but do not persist page 5.
-# hle_fs.c rejects commits whenever the snapshot site differs from stock.
+# The host activates charm persistence when the eligibility branch is present.
 if os.environ.get('DM_EXPERIMENT_CHARM_PAGE5') == '1' and NAME == 'main':
     if BUILD_ID != 'db0507f36b84200ac05f75d76ed5026f':
         raise SystemExit('charm page 5 diagnostic: unsupported main build')

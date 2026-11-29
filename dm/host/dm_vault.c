@@ -434,62 +434,71 @@ void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t
     ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
 }
 
-static void charm_restore_loaded(uint8_t *base, uint64_t game, uint64_t player) {
-    const char *wd = dm_save_workdir();
-    const char *name = *(const char **)(player + 0x10);
-    uint64_t inv = *(uint64_t *)(player + 0x90);
-    unsigned cls = *(uint32_t *)(player + 4);
-    if (!wd || !name || !*name || strchr(name, '/') || !inv ||
-        *(uint32_t *)inv != 0x01020304 || cls > 7) return;
-    for (uint64_t item = *(uint64_t *)(inv + 0x10), n = 0; item && n++ < 2048;) {
-        uint64_t data = *(uint64_t *)(item + 0x10);
-        if (!data || *(uint8_t *)(data + 0x55) == 5) return;
-        item = *(uint64_t *)(data + 0xb0);
-    }
+/* SWCH v1 persistence, reconstructed from Plus 1.1.3 dm_bag.c. */
+typedef struct {
+    uint8_t x, y;
+    uint16_t len;
+    uint8_t *bits;
+} citem;
 
-    char path[1400];
-    snprintf(path, sizeof path, "%s/%s/%s.swcharm", wd, name, name);
-    FILE *file = fopen(path, "rb");
-    if (!file) return;
-    uint8_t bytes[10 + 84 * (4 + 1024)];
-    size_t len = fread(bytes, 1, sizeof bytes, file);
-    int complete = !ferror(file) && fgetc(file) == EOF;
-    fclose(file);
-    if (!complete || len < 10 || memcmp(bytes, "SWCH", 4) || bytes[4] != 1) return;
+static pthread_mutex_t g_charm_mu = PTHREAD_MUTEX_INITIALIZER;
+static citem g_hist[1024], g_stuck[84];
+static int g_nhist, g_ncur, g_nread, g_nstuck;
+static int g_fresh, g_charm_loaded, g_charm_dirty, g_charm_error;
+static int g_charm_skips, g_charm_lastn = -1;
+static uint64_t g_charm_player, g_charm_exit_commit, g_charm_hash;
+static unsigned g_charm_exit_ticks;
+static char g_charm_name[64];
+
+static int charm_keep(citem *items, int *count, int limit, int x, int y,
+                      const uint8_t *bits, int len) {
+    if (*count == limit) return 0;
+    uint8_t *copy = malloc((size_t)len);
+    if (!copy) return 0;
+    memcpy(copy, bits, (size_t)len);
+    items[(*count)++] = (citem){ (uint8_t)x, (uint8_t)y, (uint16_t)len, copy };
+    return 1;
+}
+
+static int charm_valid(const uint8_t *bytes, size_t len, size_t offsets[84]) {
+    if (len < 10 || memcmp(bytes, "SWCH\1\0\0\0", 8)) return 0;
     unsigned count = bytes[8] | (unsigned)bytes[9] << 8;
-    if (!count || count > 84) return;
-    size_t offsets[84], at = 10;
-    uint8_t cells[84] = {0};
+    if (count > 84) return 0;
+    size_t at = 10;
     for (unsigned i = 0; i < count; ++i) {
-        if (len - at < 4) return;
-        unsigned x = bytes[at], y = bytes[at + 1];
+        if (len - at < 4) return 0;
         unsigned size = bytes[at + 2] | (unsigned)bytes[at + 3] << 8;
-        if (x >= 12 || y >= 7 || size < 7 || size > 1024 ||
-            size > len - at - 4 || cells[y * 12 + x]++) return;
-        unsigned position = bytes[at + 9] | (unsigned)bytes[at + 10] << 8;
-        if (((position >> 10) & 7) != 6 || ((position >> 2) & 15) != x ||
-            ((position >> 6) & 15) != y) return;
+        if (bytes[at] >= 12 || bytes[at + 1] >= 7 || !size ||
+            size > 1024 || size > len - at - 4) return 0;
         offsets[i] = at;
         at += 4 + size;
     }
-    if (at != len) return;
+    return at == len;
+}
+
+static int charm_restore(uint8_t *base, uint64_t game, uint64_t player,
+                         const uint8_t *bytes, unsigned count, const size_t *offsets) {
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    unsigned cls = *(uint32_t *)(player + 4);
+    if (!count) return 1;
+    if (!inv || *(uint32_t *)inv != 0x01020304 || cls > 7) return 0;
     int region = *(int32_t *)(base + 0x1dae688 + cls * 8);
     uint64_t pos = *(uint64_t *)(player + 0x38);
     uint64_t room = pos ? *(uint64_t *)(pos + 0x20) : 0;
-    if (region < 0 || region >= 30 || !room) return;
+    if (region < 0 || region >= 30 || !room) return 0;
     unsigned restored = 0;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *rec = bytes + offsets[i];
         int x = rec[0], y = rec[1], size = rec[2] | (int)rec[3] << 8, used = 0;
         uint64_t dm_item_make_n(uint8_t *, uint64_t, uint64_t, const uint8_t *, int, int *, int *);
         uint64_t item = dm_item_make_n(base, game, room, rec + 4, size, NULL, &used);
-        if (!item) break;
-        uint64_t data = *(uint64_t *)(item + 0x10);
+        uint64_t data = item ? *(uint64_t *)(item + 0x10) : 0;
         if (used != size || !data || !charm_item(base, item) ||
             !((int (*)(uint64_t, uint64_t, int, int, int, int))(base + 0x560740))(
                 inv, item, x, y, 7, region)) {
-            ((void (*)(uint64_t, uint64_t))(base + 0x658be0))(game, item);
-            break;
+            if (item) ((void (*)(uint64_t, uint64_t))(base + 0x658be0))(game, item);
+            if (!charm_keep(g_stuck, &g_nstuck, 84, x, y, rec + 4, size)) return 0;
+            continue;
         }
         *(uint8_t *)(data + 0x55) = 5;
         *(uint32_t *)(item + 0xc) = 0;
@@ -505,36 +514,201 @@ static void charm_restore_loaded(uint8_t *base, uint64_t game, uint64_t player) 
         ((void (*)(uint64_t, int))(base + 0x5cadb0))(player, 1);
     }
     LOG("charm restore: %u/%u records", restored, count);
+    return (int)restored + 1;
 }
 
-/* Route ordinary-inventory charms to page 5 in the save-blocked diagnostic. */
-static void charm_transfer_probe(uint8_t *base, uint64_t game, uint64_t player) {
-    int dm_fs_charm_diagnostic_enabled(void);
-    static int seeded;
-    if (seeded || !dm_fs_charm_diagnostic_enabled()) return;
-    const char *enabled = getenv("DM_CHARM_TRANSFER_PROBE");
-    if (!enabled || strcmp(enabled, "1")) return;
+static int charm_path(char *path, size_t cap, const char *wd, const char *ext) {
+    int n = snprintf(path, cap, "%s/%s/%s.%s", wd, g_charm_name, g_charm_name, ext);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static int charm_load(uint8_t *base, uint64_t game, uint64_t player) {
+    const char *wd = dm_save_workdir();
+    char path[1200], bad[1210];
+    if (!wd || !charm_path(path, sizeof path, wd, "swcharm")) return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return errno == ENOENT;
+    size_t capacity = 10 + 84 * (4 + 1024);
+    uint8_t *bytes = malloc(capacity);
+    if (!bytes) { fclose(file); return 0; }
+    size_t len = fread(bytes, 1, capacity, file);
+    int complete = fgetc(file) == EOF && !ferror(file);
+    int closed = fclose(file) == 0;
+    size_t offsets[84];
+    int ok = 0;
+    if (closed && complete && charm_valid(bytes, len, offsets)) {
+        unsigned count = bytes[8] | (unsigned)bytes[9] << 8;
+        ok = charm_restore(base, game, player, bytes, count, offsets);
+        g_fresh = 1;
+        g_nread = ok ? ok - 1 : 0;
+    } else if (closed && charm_path(bad, sizeof bad, wd, "swcharm.bad")) {
+        ok = rename(path, bad) == 0;
+    }
+    free(bytes);
+    return ok;
+}
+
+static void charm_snapshot(uint8_t *base, uint64_t player) {
     uint64_t inv = *(uint64_t *)(player + 0x90);
     if (!inv || *(uint32_t *)inv != 0x01020304) return;
-
-    uint64_t item = *(uint64_t *)(inv + 0x10);
-    uint64_t candidate = 0;
-    unsigned i = 0;
-    for (; item && i < 2048; ++i) {
+    uint64_t first = *(uint64_t *)(inv + 0x10), hash = 0;
+    const uint64_t factor = UINT64_C(0x100000001b3);
+    uint64_t item = first;
+    for (int i = 0; item && i < 2048; ++i) {
         uint64_t data = *(uint64_t *)(item + 0x10);
-        if (!data) return;
-        if (*(uint32_t *)item == 4 && *(uint32_t *)(item + 0xc) == 0 &&
-            *(uint8_t *)(data + 0x55) == 0 && *(uint64_t *)(data + 0xa0) == inv) {
-            uint32_t code = ((uint32_t (*)(uint64_t))(base + 0x570260))(item);
-            if (!memcmp(&code, "cm1", 3) || !memcmp(&code, "cm2", 3) ||
-                !memcmp(&code, "cm3", 3)) {
-                if (!candidate) candidate = item;
+        if (!data) break;
+        uint64_t pos = *(uint64_t *)(item + 0x38);
+        if (!*(uint32_t *)(item + 0xc) && pos && *(uint8_t *)(data + 0x55) == 5) {
+            uint64_t x = (uint64_t)(int64_t)*(int32_t *)(pos + 0x10);
+            uint64_t y = (uint64_t)(int64_t)*(int32_t *)(pos + 0x14);
+            uint64_t key = *(uint32_t *)(item + 8) * factor + x * 257 + y +
+                           ((uint64_t)*(uint32_t *)(data + 0x18) << 32);
+            hash = (hash ^ key) * factor + 1;
+        }
+        item = *(uint64_t *)(data + 0xb0);
+    }
+    if (hash == g_charm_hash) return;
+    g_charm_hash = hash;
+    g_charm_dirty = 1;
+    g_ncur = 0;
+    uint8_t bits[1024];
+    item = first;
+    for (int i = 0; item && i < 2048; ++i) {
+        uint64_t data = *(uint64_t *)(item + 0x10);
+        if (!data) break;
+        uint64_t pos = *(uint64_t *)(item + 0x38);
+        if (!*(uint32_t *)(item + 0xc) && pos && *(uint8_t *)(data + 0x55) == 5) {
+            ++g_ncur;
+            int len = dm_item_write(base, item, bits);
+            if (len <= 0 || len > (int)sizeof bits) {
+                g_charm_error = 1;
+                break;
+            }
+            int index = 0;
+            while (index < g_nhist &&
+                   (g_hist[index].len != len || memcmp(g_hist[index].bits, bits, (size_t)len)))
+                ++index;
+            if (index == g_nhist) {
+                if (g_nhist == 1024) {
+                    free(g_hist[0].bits);
+                    memmove(g_hist, g_hist + 1, (size_t)--g_nhist * sizeof *g_hist);
+                }
+                if (!charm_keep(g_hist, &g_nhist, 1024, *(int32_t *)(pos + 0x10),
+                                *(int32_t *)(pos + 0x14), bits, len)) g_charm_error = 1;
             }
         }
         item = *(uint64_t *)(data + 0xb0);
     }
-    if (!candidate || item) return;
-    if (charm_transfer_to_page5(base, game, player, inv, candidate, 0)) seeded = 1;
+}
+
+static void charm_clear(void) {
+    while (g_nhist) free(g_hist[--g_nhist].bits);
+    while (g_nstuck) free(g_stuck[--g_nstuck].bits);
+    g_ncur = g_nread = g_fresh = g_charm_skips = 0;
+    g_charm_loaded = g_charm_dirty = g_charm_error = 0;
+    g_charm_lastn = -1;
+    g_charm_hash = 0;
+    g_charm_name[0] = 0;
+}
+
+static void charm_persistence_tick(uint8_t *base, uint64_t game, uint64_t player) {
+    pthread_mutex_lock(&g_charm_mu);
+    if (!player) {
+        if (g_charm_player) {
+            g_charm_player = 0;
+            g_charm_exit_commit = dm_fs_commit_count();
+            g_charm_exit_ticks = 0;
+        } else if (g_charm_loaded && (!g_charm_dirty ||
+                   g_charm_exit_commit != dm_fs_commit_count() || ++g_charm_exit_ticks > 250)) {
+            charm_clear();
+        }
+    } else {
+        if (player != g_charm_player) {
+            charm_clear();
+            g_charm_player = player;
+            const char *name = *(const char **)(player + 0x10);
+            if (name && *name && !strchr(name, '/') && strlen(name) < sizeof g_charm_name) {
+                snprintf(g_charm_name, sizeof g_charm_name, "%s", name);
+                g_charm_loaded = 1;
+                g_charm_error = !charm_load(base, game, player);
+            }
+        }
+        if (g_charm_loaded && !g_charm_error) charm_snapshot(base, player);
+    }
+    pthread_mutex_unlock(&g_charm_mu);
+}
+
+static int charm_write_record(FILE *file, const citem *item) {
+    uint8_t header[] = { item->x, item->y, (uint8_t)item->len, (uint8_t)(item->len >> 8) };
+    return fwrite(header, 1, sizeof header, file) == sizeof header &&
+           fwrite(item->bits, 1, item->len, file) == item->len;
+}
+
+static int charm_pre_commit_locked(const char *wd) {
+    if (!g_charm_loaded || !g_charm_name[0]) return 0;
+    if (g_charm_error) return -1;
+    char path[1200], tmp[1210];
+    if (!charm_path(path, sizeof path, wd, "d2s")) return -1;
+    FILE *file = fopen(path, "rb");
+    if (!file) return -1;
+    uint8_t *save = NULL;
+    long size = 0;
+    if (!fseek(file, 0, SEEK_END)) size = ftell(file);
+    if (size > 0 && size < (16 << 20) && !fseek(file, 0, SEEK_SET)) {
+        save = malloc((size_t)size);
+        if (save && fread(save, 1, (size_t)size, file) != (size_t)size) {
+            free(save);
+            save = NULL;
+        }
+    }
+    if (fclose(file) || !save) { free(save); return -1; }
+    uint8_t found[1024];
+    int matches = 0;
+    for (int i = 0; i < g_nhist; ++i) {
+        found[i] = dm_memfind(save, (size_t)size, g_hist[i].bits, g_hist[i].len) != NULL;
+        matches += found[i];
+    }
+    free(save);
+    if (g_ncur >= g_nread && matches < g_ncur) {
+        if (g_fresh && g_charm_skips <= 7) {
+            LOG("charm commit: deferred %d, matched %d of %d", ++g_charm_skips, matches, g_ncur);
+            return -1;
+        }
+        LOG("charm commit: incomplete candidate evidence, matched %d of %d", matches, g_ncur);
+    }
+    g_charm_skips = 0;
+    if (matches < g_ncur) return -1;
+    int count = matches + g_nstuck;
+    if (count > 84 || !charm_path(path, sizeof path, wd, "swcharm") ||
+        !charm_path(tmp, sizeof tmp, wd, "swcharm.tmp")) return -1;
+    file = fopen(tmp, "wb");
+    if (!file) return -1;
+    uint8_t header[10] = { 'S', 'W', 'C', 'H', 1, 0, 0, 0, (uint8_t)count, 0 };
+    int ok = fwrite(header, 1, sizeof header, file) == sizeof header;
+    for (int i = 0; ok && i < g_nstuck; ++i) ok = charm_write_record(file, &g_stuck[i]);
+    for (int i = 0; ok && i < g_nhist; ++i)
+        if (found[i]) ok = charm_write_record(file, &g_hist[i]);
+    if (fclose(file)) ok = 0;
+    if (!ok || rename(tmp, path)) { remove(tmp); return -1; }
+    g_fresh = 0;
+    if (matches >= g_ncur) g_charm_dirty = 0;
+    if (count != g_charm_lastn) {
+        LOG("charm commit: %d records", count);
+        g_charm_lastn = count;
+    }
+    return 0;
+}
+
+static int charm_pre_commit(const char *wd) {
+    pthread_mutex_lock(&g_charm_mu);
+    int result = charm_pre_commit_locked(wd);
+    pthread_mutex_unlock(&g_charm_mu);
+    return result;
+}
+
+__attribute__((constructor)) static void charm_hook_install(void) {
+    extern int (*g_dm_charm_pre_commit_hook)(const char *);
+    g_dm_charm_pre_commit_hook = charm_pre_commit;
 }
 
 static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player,
@@ -596,7 +770,7 @@ static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player
     uint64_t data = *(uint64_t *)(candidate + 0x10);
     if (!placed && source_page) return 0;
     if (!placed || !data || *(uint64_t *)(data + 0xa0) != inv) {
-        LOG("charm transfer: insertion failed; closing diagnostic with saves blocked");
+        LOG("charm transfer: insertion failed");
         _Exit(EXIT_FAILURE);
     }
     *(uint8_t *)(data + 0x55) = 5;
@@ -615,11 +789,12 @@ static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player
 
 void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍（diag.c hud_tick）；不在局内 player 为 0 | Server tick (hud_tick in diag.c); player is 0 when not in a run
     int dm_fs_charm_diagnostic_enabled(void);
-    if (dm_fs_charm_diagnostic_enabled()) charm_count_cells(b, player);
+    if (dm_fs_charm_diagnostic_enabled()) {
+        charm_count_cells(b, player);
+        charm_persistence_tick(b, G, player);
+    }
     static uint64_t lastp;
     if (!player) { lastp = 0; g_loaded = 0; return; }
-    if (player != lastp && dm_fs_charm_diagnostic_enabled()) charm_restore_loaded(b, G, player);
-    charm_transfer_probe(b, G, player);
     { static int done; const char *e = getenv("DM_TEST_ITEM_DUMP"); if (e && !done && *(uint32_t *)(G + 0x170) >= (uint32_t)atoi(e)) { done = 1; item_dump(b, player); } }
     if (player != lastp) { lastp = player; pthread_mutex_lock(&g_vmu); const char *nm = vault_name(b); g_loaded = nm != NULL; if (nm) { strlcpy(g_vname, nm, sizeof g_vname); vault_load(nm); } else vault_clear(); pthread_mutex_unlock(&g_vmu); atomic_fetch_add(&g_vgen, 1); }   // 进局（换了玩家单位）读一次 | Read once on entering a run (the player unit changed)
     { uint32_t dq = atomic_exchange(&g_desc_req, 0); if (dq) { pthread_mutex_lock(&g_vmu); vault_desc(b, G, player, dq); pthread_mutex_unlock(&g_vmu); } }
