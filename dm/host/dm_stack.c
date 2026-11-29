@@ -48,6 +48,26 @@ static void set_quantity(uint8_t *base, uint64_t player, uint64_t item, int coun
             client, item, 1, QUANTITY, count, 0);
 }
 
+void dm_stack_srv_tick(uint8_t *base, uint64_t game, uint64_t player) {
+    // A legacy compact record carries no quantity. Only live, placed items
+    // with that record flag qualify. set_quantity clears it after conversion.
+    if ((*(uint32_t *)(game + 0x170) & 7) != 0) return;
+    const uint64_t *items = (const uint64_t *)(game + 0x2e30);
+    for (unsigned bucket = 0; bucket < 128; ++bucket) {
+        uint64_t item = items[bucket];
+        for (unsigned n = 0; item && n < 4096; ++n, item = *(uint64_t *)(item + 0x158)) {
+            if (*(uint32_t *)item != 4) continue;
+            uint32_t mode = *(uint32_t *)(item + 0xc);
+            if (mode != 0 && mode != 2) continue;
+            uint64_t data = *(uint64_t *)(item + 0x10);
+            if (!data || !(*(uint32_t *)(data + 0x18) & 0x200000u) ||
+                !*(uint64_t *)(data + 0xa0)) continue;
+            if (is_potion(base, item) && quantity(base, item) == 0)
+                set_quantity(base, player, item, 1);
+        }
+    }
+}
+
 static void destroy(uint8_t *base, uint64_t game, uint64_t item) {
     ((void (*)(uint64_t, uint64_t))(base + 0x658be0))(game, item);
 }
