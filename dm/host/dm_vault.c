@@ -351,11 +351,18 @@ static void charm_other_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet
         LOG("charm quick transfer refused: id=%u remains in personal stash", id);
 }
 
+static void charm_pick_ground(uint8_t *, uint64_t *, const uint8_t *);
+
 /* Page-5 clicks retain the stock cursor protocol. Stage a take in page 0
  * for the original 0x19 handler, as the reference host does. */
 void dm_charm_c2s(uint8_t *base, uint64_t *regs, const uint8_t *packet, uint32_t length) {
     int dm_fs_charm_diagnostic_enabled(void);
     if (!dm_fs_charm_diagnostic_enabled() || !base) return;
+    if (length == 17 && packet[0] == 0x16) {
+        charm_pick_ground(base, regs, packet);
+        return;
+    }
+
     if (length == 21 && (packet[0] == 0x1f || packet[0] == 0x54)) {
         charm_other_c2s(base, regs, packet);
         return;
@@ -723,8 +730,8 @@ __attribute__((constructor)) static void charm_hook_install(void) {
     g_dm_charm_pre_commit_hook = charm_pre_commit;
 }
 
-static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player,
-                                   uint64_t inv, uint64_t candidate, unsigned source_page) {
+static int charm_find_space(uint8_t *base, uint64_t player, uint64_t inv, uint64_t candidate,
+                            int *x_out, int *y_out, int *region_out) {
     uint32_t cls = *(uint32_t *)(player + 4);
     uint8_t version = *(uint8_t *)(candidate + 0x1bd);
     if (cls > 7 || version < 1 || version > 3) return 0;
@@ -740,10 +747,6 @@ static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player
     if (!regions || !rows) return 0;
     const uint8_t *geometry = (const uint8_t *)(regions + region * 0xf0 + 0x10);
     const uint8_t *size = (const uint8_t *)(rows + type * 0x1c0 + 0x11e);
-    uint64_t pos = *(uint64_t *)(candidate + 0x38);
-    if (!pos) return 0;
-    int old_x = *(int32_t *)(pos + 0x10);
-    int old_y = *(int32_t *)(pos + 0x14);
     if (geometry[0] != 12 || geometry[1] != 7 || !size[0] || !size[1] ||
         size[0] > geometry[0] || size[1] > geometry[1]) {
         LOG("charm transfer: region %d geometry %ux%u cannot accept %ux%u",
@@ -774,6 +777,20 @@ static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player
     }
     if (dest_y < 0) return 0;
 
+    *x_out = dest_x;
+    *y_out = dest_y;
+    *region_out = region;
+    return 1;
+}
+
+static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player,
+                                   uint64_t inv, uint64_t candidate, unsigned source_page) {
+    int dest_x, dest_y, region;
+    if (!charm_find_space(base, player, inv, candidate, &dest_x, &dest_y, &region)) return 0;
+    uint64_t pos = *(uint64_t *)(candidate + 0x38);
+    if (!pos) return 0;
+    int old_x = *(int32_t *)(pos + 0x10);
+    int old_y = *(int32_t *)(pos + 0x14);
     if (!source_page)
         ((void (*)(int, uint64_t, uint64_t, int))(base + 0x645820))(
             *(uint8_t *)(game + 0x106), candidate, player, 0);
@@ -797,6 +814,40 @@ static int charm_transfer_to_page5(uint8_t *base, uint64_t game, uint64_t player
     LOG("charm transfer: id=%u inserted at page 5 (%d,%d)",
         *(uint32_t *)(candidate + 8), dest_x, dest_y);
     return 1;
+}
+
+static void charm_pick_ground(uint8_t *base, uint64_t *regs, const uint8_t *packet) {
+    uint64_t game = regs[0], player = regs[1];
+    if (!game || !player) return;
+    uint32_t id;
+    memcpy(&id, packet + 1, sizeof id);
+    uint64_t dm_diag_srv_item(uint32_t);
+    uint64_t item = dm_diag_srv_item(id);
+    if (!item || !charm_item(base, item)) return;
+
+    charm_consume_packet(regs);
+    uint64_t inv = *(uint64_t *)(player + 0x90);
+    if (!inv || *(uint32_t *)inv != 0x01020304 || *(uint64_t *)(inv + 0x40)) return;
+    int x, y, region;
+    if (!charm_find_space(base, player, inv, item, &x, &y, &region)) {
+        LOG("charm ground: no fitting space, item %u remains on ground", id);
+        return;
+    }
+
+    // Reuse the native reach, coordinate and pickup checks. Flag zero uses the
+    // native cursor destination, so the ordinary grid is never involved.
+    uint8_t take[17];
+    memcpy(take, packet, sizeof take);
+    memset(take + 13, 0, 4);
+    ((int (*)(uint64_t, uint64_t, const uint8_t *, uint32_t))
+     (base + 0x6d5950))(game, player, take, sizeof take);
+    if (*(uint64_t *)(inv + 0x40) != item) return;
+
+    uint8_t put[17] = { 0x18 };
+    uint32_t dest[] = { id, (uint32_t)x, (uint32_t)y, 5 };
+    memcpy(put + 1, dest, sizeof dest);
+    dm_charm_c2s(base, regs, put, sizeof put);
+    LOG("charm ground: item %u routed through native cursor to page 5", id);
 }
 
 void dm_vault_tick(uint64_t G, uint64_t player, uint8_t *b) {   // 服务端拍（diag.c hud_tick）；不在局内 player 为 0 | Server tick (hud_tick in diag.c); player is 0 when not in a run

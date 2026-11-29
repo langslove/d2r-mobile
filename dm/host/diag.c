@@ -1243,7 +1243,7 @@ static void c2s_obs(const uint64_t *regs) {
     tk_rd(regs[0] + 0x170, &tick, 4);
     if (regs[1] && tk_rd(regs[1] + 8, &uid, 4)) hu = 1;
     uint8_t b[512]; uint32_t n = len < 512 ? len : 512; if (!tk_rd(regs[2], b, n)) n = 0;
-    if ((n == 17 && (b[0] == 0x18 || b[0] == 0x19)) ||
+    if ((n == 17 && (b[0] == 0x16 || b[0] == 0x18 || b[0] == 0x19)) ||
         (n == 21 && (b[0] == 0x1f || b[0] == 0x54))) {
         void dm_charm_c2s(uint8_t *, uint64_t *, const uint8_t *, uint32_t);
         for (int k = 0; k < g_nmod; ++k) {
@@ -1379,6 +1379,8 @@ static int cube_pickup_rewrite(const uint64_t *regs, uint8_t out[4 + 25]) {
     }
     uint32_t mode = 0; if (!u || !tk_rd(u + 0xC, &mode, 4) || mode != 3) return 0;   // 3 = 在地上 | 3 = on the ground
     int (*is_type)(uint64_t, int) = (void *)(m->base + 0x574bc0); int (*stackable)(uint64_t) = (void *)(m->base + 0x5722f0);
+    int dm_fs_charm_diagnostic_enabled(void);
+    if (dm_fs_charm_diagnostic_enabled() && is_type(u, 13)) return 0;
     if (is_type(u, 0x16) || is_type(u, 0x12) || stackable(u)) return 0;
     if (!tk_rd(p + 0xd8, &game, 8) || !game || !tk_rd(p + 0x90, &inv, 8) || !inv) return 0;
     if (((autoplace_res (*)(uint64_t, uint64_t, uint64_t))(m->base + 0x646840))(game, p, u).ok) return 0;
